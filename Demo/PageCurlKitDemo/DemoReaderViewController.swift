@@ -163,7 +163,7 @@ final class DemoReaderViewController: UIViewController {
         let text = UILabel()
         text.attributedText = body
         text.numberOfLines = 0
-        text.lineBreakMode = .byTruncatingTail
+        text.lineBreakMode = .byWordWrapping
         text.translatesAutoresizingMaskIntoConstraints = false
         text.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         page.addSubview(text)
@@ -187,11 +187,13 @@ final class DemoReaderViewController: UIViewController {
         return page
     }
 
-    /// Every page starts at its own paragraph, so neighbouring pages differ while they turn.
+    /// Every page starts at its own paragraph, so neighbouring pages differ while they turn. The text
+    /// is longer than any page: what does not fit is cut off after the last whole line.
     private static func pageText(index: Int) -> String {
         let paragraphs = sampleText.components(separatedBy: "\n")
         let shift = index % paragraphs.count
-        return (Array(paragraphs[shift...]) + Array(paragraphs[..<shift])).joined(separator: "\n")
+        let round = Array(paragraphs[shift...]) + Array(paragraphs[..<shift])
+        return Array(repeating: round, count: 5).flatMap { $0 }.joined(separator: "\n")
     }
 
     private static let sampleText = """
