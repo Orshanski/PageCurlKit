@@ -4,6 +4,8 @@ import CoreGraphics
 struct StageUniforms {
     var width: Float = 0
     var height: Float = 0
+    var eyeX: Float = 0
+    var eyeY: Float = 0
     var eyeDistance: Float = 0
     var direction: Float = 1
     var originX: Float = 0
@@ -13,17 +15,23 @@ struct StageUniforms {
     var paperR: Float = 1
     var paperG: Float = 1
     var paperB: Float = 1
+    /// 0 — no shadow.
     var shadowStrength: Float = 0
+    /// Screen points the shadow moves per point of the leaf's height.
     var shadowShiftX: Float = 0
     var shadowShiftY: Float = 0
     var shadowSoftening: Float = 0
     var shadowMaxWidth: Float = 0
     var shadowMinimumWidth: Float = 0
+    /// The softest level made for this frame.
     var shadowTopLevel: Float = 0
+    /// Toward the lamp, unit length, in screen axes: y down, z toward the reader.
     var lampX: Float = 0
     var lampY: Float = 0
     var lampZ: Float = 1
+    /// 0 — the leaf keeps the page's tone.
     var leafTone: Float = 0
+    /// 0 — no slope into the binding: a single page, or the spine shadow is off.
     var gutterHalfWidth: Float = 0
 }
 
@@ -51,6 +59,17 @@ struct CurlStage {
         (isSpread && !forward) ? -1 : 1
     }
 
+    /// The spread and the single page of one screen, for what is made ahead of a turn: none of it
+    /// depends on the direction or the paper.
+    static func ahead(sizePoints: CGSize, configuration: PageCurlConfiguration) -> [CurlStage] {
+        [true, false].map { isSpread in
+            CurlStage(
+                sizePoints: sizePoints, isSpread: isSpread, forward: true,
+                paper: (1, 1, 1), configuration: configuration
+            )
+        }
+    }
+
     init(
         sizePoints: CGSize, isSpread: Bool, forward: Bool,
         paper: (r: Float, g: Float, b: Float), configuration: PageCurlConfiguration
@@ -69,9 +88,10 @@ struct CurlStage {
         spineShadow = configuration.spineShadow
     }
 
-    /// A lifted leaf is never farther from the screen than its width, so the eye stays beyond that.
-    var eyeDistance: Float {
-        max(sheetHeight * eyeDistanceToHeight, sheetWidth * 1.5)
+    /// In screen points; z is the distance from the screen.
+    var eye: SIMD3<Float> {
+        // A lifted leaf is never farther from the screen than its width, so the eye stays beyond that.
+        SIMD3(screenHalfWidth, sheetHeight / 2, max(sheetHeight * eyeDistanceToHeight, sheetWidth * 1.5))
     }
 
     /// Screen x of the leaf's axis: the spine of a spread, the left edge of a single page.
@@ -79,12 +99,15 @@ struct CurlStage {
         isSpread ? screenHalfWidth : 0
     }
 
-    /// `rise` is how high the leaf stands, in points.
-    func uniforms(rise: Float) -> StageUniforms {
+    /// `rise` is how high the leaf stands, in points. Without the silhouette's textures there is
+    /// nothing to draw the shadow from.
+    func uniforms(rise: Float, hasSilhouette: Bool) -> StageUniforms {
         var u = StageUniforms()
         u.width = sheetWidth
         u.height = sheetHeight
-        u.eyeDistance = eyeDistance
+        u.eyeX = eye.x
+        u.eyeY = eye.y
+        u.eyeDistance = eye.z
         u.direction = direction
         u.originX = originX
         u.halfWidth = screenHalfWidth
@@ -100,7 +123,7 @@ struct CurlStage {
         if isSpread, let spineShadow {
             u.gutterHalfWidth = Float(spineShadow.width) / 2
         }
-        if shadow.isEnabled {
+        if hasSilhouette, let levels = shadow.levels {
             // The whole shadow fades as the leaf comes down flat at either end of the turn, so no
             // line is left along its edge; while the leaf is up, it is full even at the spine.
             let t = min(max(rise / 60, 0), 1)
@@ -111,7 +134,7 @@ struct CurlStage {
             u.shadowSoftening = Float(shadow.softening)
             u.shadowMaxWidth = Float(shadow.maxWidth)
             u.shadowMinimumWidth = Float(shadow.minimumWidth)
-            u.shadowTopLevel = Float(CurlShadowLevels.needed(maxWidth: u.shadowMaxWidth) - 1)
+            u.shadowTopLevel = Float(levels - 1)
         }
         return u
     }

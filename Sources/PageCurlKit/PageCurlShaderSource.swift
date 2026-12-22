@@ -7,63 +7,13 @@
 // its back is a translucent mirror of the leaf itself, like thin paper).
 let pageCurlShaderSource = curlSharedShaders + """
 struct CurlUniforms {
+    LeafStage stage;
     float theta;
     float apexY;
     float rotation;
     float conic;
     float cylinderRadius;
-    float width;
-    float height;
-    float eyeDistance;
-    float direction;
-    float originX;
-    float halfWidth;
-    float isSingle;
-    float backMix;
-    float paperR;
-    float paperG;
-    float paperB;
-    float shadowStrength;
-    float shadowShiftX;
-    float shadowShiftY;
-    float shadowSoftening;
-    float shadowMaxWidth;
-    float shadowMinimumWidth;
-    float shadowTopLevel;
-    float lampX;
-    float lampY;
-    float lampZ;
-    float leafTone;
-    float gutterHalfWidth;
 };
-
-static LeafStage stageOf(constant CurlUniforms &u) {
-    LeafStage s;
-    s.width = u.width;
-    s.height = u.height;
-    s.eyeDistance = u.eyeDistance;
-    s.direction = u.direction;
-    s.originX = u.originX;
-    s.halfWidth = u.halfWidth;
-    s.isSingle = u.isSingle;
-    s.backMix = u.backMix;
-    s.paperR = u.paperR;
-    s.paperG = u.paperG;
-    s.paperB = u.paperB;
-    s.shadowStrength = u.shadowStrength;
-    s.shadowShiftX = u.shadowShiftX;
-    s.shadowShiftY = u.shadowShiftY;
-    s.shadowSoftening = u.shadowSoftening;
-    s.shadowMaxWidth = u.shadowMaxWidth;
-    s.shadowMinimumWidth = u.shadowMinimumWidth;
-    s.shadowTopLevel = u.shadowTopLevel;
-    s.lampX = u.lampX;
-    s.lampY = u.lampY;
-    s.lampZ = u.lampZ;
-    s.leafTone = u.leafTone;
-    s.gutterHalfWidth = u.gutterHalfWidth;
-    return s;
-}
 
 // Sheet point (x from the spine, y from the top edge) to the leaf in space: x across the screen
 // away from the spine, y down, z toward the reader.
@@ -72,7 +22,7 @@ static float3 curlPoint(float x, float y, constant CurlUniforms &u) {
     // tiny and the radius huge, and the fast ones give a lift of tens of points out of nothing.
     // The cone tight at the bottom is the top one with the sheet turned upside down.
     bool bottom = u.conic < 0.0;
-    float yc = bottom ? u.height - y : y;
+    float yc = bottom ? u.stage.height - y : y;
     float sinT = precise::sin(u.theta);
     float R = length(float2(x, yc - u.apexY));
     float r = R * sinT;
@@ -85,7 +35,7 @@ static float3 curlPoint(float x, float y, constant CurlUniforms &u) {
         sag * precise::cos(u.theta)
     );
     if (bottom) {
-        cone.y = u.height - cone.y;
+        cone.y = u.stage.height - cone.y;
     }
 
     float b = x / u.cylinderRadius;
@@ -107,14 +57,15 @@ vertex LeafVaryings leaf_vertex(
     constant CurlUniforms &u [[buffer(1)]],
     uint vid [[vertex_id]]
 ) {
+    LeafStage s = u.stage;
     float4 v = vertices[vid];
     float3 p = curlPoint(v.x, v.y, u);
     // The surface's slope from the leaf's own shape, 2 pt apart along the sheet.
     float3 alongX = curlPoint(v.x + 2.0, v.y, u) - p;
     float3 alongY = curlPoint(v.x, v.y + 2.0, u) - p;
-    alongX.x *= u.direction;
-    alongY.x *= u.direction;
-    return leafVaryings(v, p, normalize(cross(alongX, alongY)) * u.direction, stageOf(u));
+    alongX.x *= s.direction;
+    alongY.x *= s.direction;
+    return leafVaryings(v, p, normalize(cross(alongX, alongY)) * s.direction, s);
 }
 
 fragment float4 leaf_fragment(
@@ -126,7 +77,7 @@ fragment float4 leaf_fragment(
     constant float *table [[buffer(2)]],
     constant float2 &spineBand [[buffer(3)]]
 ) {
-    LeafStage s = stageOf(u);
+    LeafStage s = u.stage;
     float4 c = leafColor(in.faceUV, in.backUV, isFront, s, faceTex, backTex);
     float tone = leafTone(in.normal, isFront, s, table)
         * leafBand(in.sheet.x, isFront, s, table, spineBand);
@@ -146,7 +97,7 @@ vertex ShadowVaryings shadow_vertex(
 ) {
     float4 v = vertices[vid];
     float3 p = curlPoint(v.x, v.y, u);
-    LeafStage s = stageOf(u);
+    LeafStage s = u.stage;
     ShadowVaryings out;
     out.position = onPage(lampPlace(p, s), s);
     out.height = max(p.z, 0.0);
@@ -165,7 +116,7 @@ fragment float4 background_fragment(
     constant float *table [[buffer(2)]],
     constant float &spineBand [[buffer(3)]]
 ) {
-    LeafStage s = stageOf(u);
+    LeafStage s = u.stage;
     // Where the spine's band and the leaf's shadow meet, the darker of the two: both are the same
     // shadow, so the spine does not jump when the leaf lifts.
     float tone = min(

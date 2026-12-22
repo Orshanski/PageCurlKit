@@ -4,14 +4,8 @@ import CoreGraphics
 /// this and knows nothing else about it.
 protocol CurlLeaf {
     static var look: LeafLook { get }
-    /// Work that a turn of this size needs, to be run off the main thread; nil — nothing to do.
-    static func workAhead(
-        sizePoints: CGSize, configuration: PageCurlConfiguration
-    ) -> (@Sendable () -> Void)?
-
-    /// How wide the softest copy of the leaf's silhouette must be, in points; nil — the leaf needs
-    /// no silhouette.
-    static func silhouetteSoftness(_ configuration: PageCurlConfiguration) -> Float?
+    /// What turns of these stages need worked out; nil — nothing.
+    static func workAhead(for stages: [CurlStage], configuration: PageCurlConfiguration) -> LeafWork?
 
     init(stage: CurlStage, configuration: PageCurlConfiguration)
 
@@ -24,30 +18,32 @@ protocol CurlLeaf {
 }
 
 extension CurlLeaf {
-    static func workAhead(
-        sizePoints: CGSize, configuration: PageCurlConfiguration
-    ) -> (@Sendable () -> Void)? {
+    static func workAhead(for stages: [CurlStage], configuration: PageCurlConfiguration) -> LeafWork? {
         nil
-    }
-
-    static func silhouetteSoftness(_ configuration: PageCurlConfiguration) -> Float? {
-        configuration.shadow.isEnabled ? Float(configuration.shadow.maxWidth) : nil
-    }
-
-    static func direction(isSpread: Bool, forward: Bool) -> Float {
-        CurlStage.direction(isSpread: isSpread, forward: forward)
     }
 
     var sheetWidth: Float { stage.sheetWidth }
     var sheetHeight: Float { stage.sheetHeight }
     var screenHalfWidth: Float { stage.screenHalfWidth }
-    var direction: Float { stage.direction }
+}
+
+/// Something worked out off the main thread before a turn needs it.
+struct LeafWork {
+    /// The same for works that give the same result.
+    let id: AnyHashable
+    /// Leaves no trace when its task is cancelled.
+    let run: @Sendable () async -> Void
 }
 
 struct LeafFrame {
     /// Bound for all of the leaf's functions.
-    var constants: [Float]
-    var drawsSilhouette: Bool
+    let constants: [Float]
+    let drawsSilhouette: Bool
+
+    init(constants: [Float], stage: StageUniforms) {
+        self.constants = constants
+        drawsSilhouette = stage.shadowStrength > 0
+    }
 
     /// The fields of a struct made of floats alone.
     static func floats<Uniforms>(of uniforms: Uniforms) -> [Float] {
@@ -78,7 +74,6 @@ struct LeafLook: Sendable {
         var isOverlay = false
     }
 
-    /// Identifies the look among the compiled ones.
     let name: String
     let source: String
     let silhouetteVertex: String

@@ -3,6 +3,26 @@ import QuartzCore
 import os
 import simd
 
+/// Where a share of an evenly sampled table falls: `f` of the way from sample `i` to the next one.
+private struct TablePlace {
+    let i: Int
+    let f: Double
+
+    init(share: Double, count: Int) {
+        let place = min(max(share, 0), 1) * Double(count - 1)
+        i = min(Int(place), count - 2)
+        f = place - Double(i)
+    }
+
+    func value(in table: [Double]) -> Double {
+        table[i] + (table[i + 1] - table[i]) * f
+    }
+
+    func value(in table: [SIMD3<Double>]) -> SIMD3<Double> {
+        table[i] + (table[i + 1] - table[i]) * f
+    }
+}
+
 /// The cross-section of a sheet of paper folded over: the curvature follows √sin of the slope, so
 /// the bend starts and ends softly. Lengths are in bend radii.
 enum PaperFold {
@@ -41,9 +61,7 @@ enum PaperFold {
     }()
 
     static func slope(at t: Double) -> Double {
-        let place = min(max(t / length, 0), 1) * Double(samples)
-        let i = min(Int(place), samples - 1)
-        return slopes[i] + (slopes[i + 1] - slopes[i]) * (place - Double(i))
+        TablePlace(share: t / length, count: samples + 1).value(in: slopes)
     }
 
     static func curvature(at t: Double) -> Double {
@@ -51,7 +69,6 @@ enum PaperFold {
     }
 }
 
-/// One position of the rolling leaf.
 struct RollingLeafPose {
     /// The fold's distance from the spine at the top edge, points.
     var fold: Double
@@ -64,12 +81,11 @@ struct RollingLeafPose {
 }
 
 /// The sheet and the way it rolls: all that the corner's path depends on.
-struct RollingLeafSheet: Equatable, Sendable {
+struct RollingLeafSheet: Hashable, Sendable {
     let width: Double
     let height: Double
-    let eyeDistance: Double
-    /// The eye's x in the leaf's own axis, from the spine.
-    let eyeX: Double
+    /// x is counted from the leaf's axis.
+    let eye: SIMD3<Double>
     /// Points.
     let bendRadius: Double
     let arcDepth: Double
@@ -77,8 +93,7 @@ struct RollingLeafSheet: Equatable, Sendable {
     init(stage: CurlStage, style: RollingLeafStyle) {
         width = Double(stage.sheetWidth)
         height = Double(stage.sheetHeight)
-        eyeDistance = Double(stage.eyeDistance)
-        eyeX = Double(stage.screenHalfWidth - stage.originX)
+        eye = SIMD3(Double(stage.eye.x - stage.originX), Double(stage.eye.y), Double(stage.eye.z))
         bendRadius = Double(style.bendRadius) * width
         arcDepth = Double(style.arcDepth) * height
     }
@@ -96,7 +111,10 @@ struct RollingLeafSheet: Equatable, Sendable {
         let start = width * Self.tiltFadeStart
         let u = min(max((rolled - start) / (width - start), 0), 1)
         let tilt = turn / 2 * (1 - u * u * u * (u * (6 * u - 15) + 10))
-        let opening = left > 1e-3 ? atan(min(max((turn - 2 * tilt) / left, -0.2), 0.2)) : 0
+        // On a tall sheet with a tight bend a wider cone would bring its apex onto the sheet: at the
+        // sheet's tight edge at least a tenth of the bend's radius is left.
+        let widest = min(0.9 * 2 * bendRadius * cos(tilt) / height, 0.2)
+        let opening = left > 1e-3 ? atan(min(max((turn - 2 * tilt) / left, -widest), widest)) : 0
         return RollingLeafPose(
             fold: max(width - rolled, 0), used: used, tilt: tilt,
             // An opening of zero would put the apex at infinity.
@@ -104,11 +122,12 @@ struct RollingLeafSheet: Equatable, Sendable {
         )
     }
 
-    private static let tiltFadeStart = 100.0 / 688
+    private static let tiltFadeStart = 100 / Double(RollingLeafModel.width)
 
+    /// `seenAt` in the shared shaders, with x counted from the leaf's axis.
     func screen(_ p: SIMD3<Double>) -> SIMD2<Double> {
-        let centre = SIMD2(eyeX, height / 2)
-        return centre + (SIMD2(p.x, p.y) - centre) * (eyeDistance / (eyeDistance - p.z))
+        let above = SIMD2(eye.x, eye.y)
+        return above + (SIMD2(p.x, p.y) - above) * (eye.z / (eye.z - p.z))
     }
 }
 
@@ -117,6 +136,8 @@ struct RollingLeafSheet: Equatable, Sendable {
 /// distance to the apex never enters a difference.
 struct RollingLeafSurface {
     static let steps = 256
+    /// Less than this left of the bend is none, in bend radii.
+    static let shortestSpan = 1e-6
 
     private let foldX: Double
     private let height: Double
@@ -170,21 +191,22 @@ struct RollingLeafSurface {
         }
     }
 
-    /// The sheet point (x from the spine, y from the top edge) in space.
+    /// The sheet point (x from the spine, y from the top edge) in space; `rollPoint` in the shader
+    /// is the same formula.
     func point(_ x: Double, _ y: Double) -> SIMD3<Double> {
         let dx = x - foldX
         let dy = y - height
         let a = dx * along.x + dy * along.y
         let b = dx * across.x + dy * across.y
-        guard b > 0 else { return SIMD3(x, y, 0) }
+        guard b >= 0 else { return SIMD3(x, y, 0) }
         let distance = ((apexDistance + a) * (apexDistance + a) + b * b).squareRoot()
         let beyond = (2 * apexDistance * a + a * a + b * b) / (distance + apexDistance)
         let angle = atan2(b, apexDistance + a)
-        let place = span > 1e-9 ? min(angle / tangent / span, 1) * Double(Self.steps) : 0
-        let i = min(Int(place), Self.steps - 1)
-        let f = place - Double(i)
-        let way = travelled[i] + (travelled[i + 1] - travelled[i]) * f
-        let direction = directions[i] + (directions[i + 1] - directions[i]) * f
+        let place = TablePlace(
+            share: span > Self.shortestSpan ? angle / tangent / span : 0, count: Self.steps + 1
+        )
+        let way = place.value(in: travelled)
+        let direction = place.value(in: directions)
         let past = max(angle - span * tangent, 0)
         let half = sin(past / 2)
         let ruling = along + tangent * way
@@ -206,7 +228,8 @@ struct RollingLeafTurn: Sendable {
 
     private static let samples = 1500
 
-    init(sheet: RollingLeafSheet) {
+    /// `beforeEachPlace` may stop the search by throwing.
+    init(sheet: RollingLeafSheet, beforeEachPlace: () throws -> Void) rethrows {
         self.sheet = sheet
         // How far below the arc the top corner is.
         func miss(rolled: Double, turn: Double) -> Double {
@@ -216,10 +239,11 @@ struct RollingLeafTurn: Sendable {
             return corner.y - sheet.arcDepth * sin(.pi * share)
         }
 
-        let from = 170.0 / 688 * sheet.width
+        let from = 170 / Double(RollingLeafModel.width) * sheet.width
         let to = sheet.path * 0.93
         var found: [(rolled: Double, turn: Double)] = []
         for i in 0..<70 {
+            try beforeEachPlace()
             let rolled = from + (to - from) * Double(i) / 69
             var low = 0.0
             var high = Double.pi / 4
@@ -265,33 +289,51 @@ struct RollingLeafTurn: Sendable {
     }
 
     func turn(rolled: Double) -> Double {
-        let place = min(max(rolled / sheet.path, 0), 1) * Double(Self.samples - 1)
-        let i = min(Int(place), Self.samples - 2)
-        return turns[i] + (turns[i + 1] - turns[i]) * (place - Double(i))
+        TablePlace(share: rolled / sheet.path, count: Self.samples).value(in: turns)
     }
 }
 
-/// The turns worked out for the last sheets: finding one takes too long for a frame.
+/// The turns worked out for the last values: finding one takes too long for a frame.
 final class RollingLeafTurnStore: Sendable {
     static let shared = RollingLeafTurnStore()
 
-    /// The spread and the single page of one size.
-    private static let capacity = 2
     private let turns = OSAllocatedUnfairLock<[RollingLeafTurn]>(initialState: [])
 
     func turn(for sheet: RollingLeafSheet) -> RollingLeafTurn {
-        if let ready = turns.withLock({ $0.first { $0.sheet == sheet } }) { return ready }
+        if let ready = ready(sheet) { return ready }
+        let made = Self.workOut(sheet) {}
+        turns.withLock { $0 = [made] }
+        return made
+    }
+
+    /// Puts the turns of all the sheets in place of the old ones at once; a cancelled task changes
+    /// nothing.
+    func makeReady(_ sheets: [RollingLeafSheet]) async {
+        guard let made = try? sheets.map({ sheet in
+            try ready(sheet) ?? Self.workOut(sheet, beforeEachPlace: Task.checkCancellation)
+        }) else { return }
+        // The task is cancelled on the main thread, so there an old one cannot overwrite a newer.
+        await MainActor.run {
+            if !Task.isCancelled { turns.withLock { $0 = made } }
+        }
+    }
+
+    private func ready(_ sheet: RollingLeafSheet) -> RollingLeafTurn? {
+        turns.withLock { $0.first { $0.sheet == sheet } }
+    }
+
+    private static func workOut(
+        _ sheet: RollingLeafSheet, beforeEachPlace: () throws -> Void
+    ) rethrows -> RollingLeafTurn {
         let startedAt = CACurrentMediaTime()
-        let made = RollingLeafTurn(sheet: sheet)
+        let made = try RollingLeafTurn(sheet: sheet, beforeEachPlace: beforeEachPlace)
         let milliseconds = (CACurrentMediaTime() - startedAt) * 1000
         let onMain = Thread.isMainThread
         curlLog.notice("leaf turn worked out in \(milliseconds, format: .fixed(precision: 1)) ms, main thread: \(onMain)")
-        turns.withLock { $0 = [made] + $0.prefix(Self.capacity - 1) }
         return made
     }
 }
 
-/// One turn of the leaf that rolls over the page.
 struct RollingLeafTrajectory: CurlLeaf {
     static let look = LeafLook(
         name: "rolling leaf",
@@ -309,20 +351,10 @@ struct RollingLeafTrajectory: CurlLeaf {
         ]
     )
 
-    static func workAhead(
-        sizePoints: CGSize, configuration: PageCurlConfiguration
-    ) -> (@Sendable () -> Void)? {
+    static func workAhead(for stages: [CurlStage], configuration: PageCurlConfiguration) -> LeafWork? {
         let style = style(of: configuration)
-        let sheets = [true, false].map { isSpread in
-            RollingLeafSheet(
-                stage: CurlStage(
-                    sizePoints: sizePoints, isSpread: isSpread, forward: true,
-                    paper: (1, 1, 1), configuration: configuration
-                ),
-                style: style
-            )
-        }
-        return { sheets.forEach { _ = RollingLeafTurnStore.shared.turn(for: $0) } }
+        let sheets = stages.map { RollingLeafSheet(stage: $0, style: style) }
+        return LeafWork(id: sheets) { await RollingLeafTurnStore.shared.makeReady(sheets) }
     }
 
     private static func style(of configuration: PageCurlConfiguration) -> RollingLeafStyle {
@@ -354,13 +386,12 @@ struct RollingLeafTrajectory: CurlLeaf {
 
     func frame(atProgress progress: Float, hasSilhouette: Bool) -> LeafFrame {
         let surface = surface(atProgress: progress)
-        var uniforms = stage.uniforms(rise: Float(rise(of: surface)))
-        if !hasSilhouette { uniforms.shadowStrength = 0 }
+        let uniforms = stage.uniforms(rise: Float(rise(of: surface)), hasSilhouette: hasSilhouette)
         return LeafFrame(
             constants: LeafFrame.floats(of: uniforms)
                 + [Float(style.edgeLineWidth), Float(style.edgeLineDarkness)]
                 + surface.shaderConstants,
-            drawsSilhouette: uniforms.shadowStrength > 0
+            stage: uniforms
         )
     }
 

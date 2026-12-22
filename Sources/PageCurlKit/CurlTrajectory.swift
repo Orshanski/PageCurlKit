@@ -2,6 +2,7 @@ import Foundation
 
 /// Field order and types must match `CurlUniforms` in the shader.
 struct CurlUniforms {
+    var stage = StageUniforms()
     /// Cone angle, radians; π/2 is a flat sheet.
     var theta: Float = .pi / 2
     /// Cone apex on the spine line, sheet points from the top edge; always above the sheet.
@@ -11,35 +12,6 @@ struct CurlUniforms {
     /// +1 — the cone tight at the top corner, 0 — the cylinder, −1 — the cone tight at the bottom.
     var conic: Float = 0
     var cylinderRadius: Float = 0
-    var width: Float = 0
-    var height: Float = 0
-    var eyeDistance: Float = 0
-    var direction: Float = 1
-    var originX: Float = 0
-    var halfWidth: Float = 0
-    var isSingle: Float = 0
-    var backMix: Float = 0
-    var paperR: Float = 1
-    var paperG: Float = 1
-    var paperB: Float = 1
-    /// 0 — no shadow.
-    var shadowStrength: Float = 0
-    /// Screen points the shadow moves per point of the leaf's height.
-    var shadowShiftX: Float = 0
-    var shadowShiftY: Float = 0
-    var shadowSoftening: Float = 0
-    var shadowMaxWidth: Float = 0
-    var shadowMinimumWidth: Float = 0
-    /// The softest level made for this frame.
-    var shadowTopLevel: Float = 0
-    /// Toward the lamp, unit length, in screen axes: y down, z toward the reader.
-    var lampX: Float = 0
-    var lampY: Float = 0
-    var lampZ: Float = 1
-    /// 0 — the leaf keeps the page's tone.
-    var leafTone: Float = 0
-    /// 0 — no slope into the binding: a single page, or the spine shadow is off.
-    var gutterHalfWidth: Float = 0
 }
 
 /// A pose of the leaf in the units of Microsoft's Project Austin: angles in degrees, the apex in
@@ -254,22 +226,19 @@ struct CurlTrajectory: CurlLeaf {
     }
 
     func frame(atProgress progress: Float, hasSilhouette: Bool) -> LeafFrame {
-        var uniforms = uniforms(atProgress: progress)
-        if !hasSilhouette { uniforms.shadowStrength = 0 }
-        return LeafFrame(
-            constants: LeafFrame.floats(of: uniforms), drawsSilhouette: uniforms.shadowStrength > 0
-        )
+        let uniforms = uniforms(atProgress: progress, hasSilhouette: hasSilhouette)
+        return LeafFrame(constants: LeafFrame.floats(of: uniforms), stage: uniforms.stage)
     }
 
-    func uniforms(atProgress t: Float) -> CurlUniforms {
-        uniforms(for: track.pose(atProgress: t))
-    }
-
-    func uniforms(for pose: CurlPose) -> CurlUniforms {
+    func uniforms(atProgress progress: Float, hasSilhouette: Bool) -> CurlUniforms {
+        let pose = track.pose(atProgress: progress)
         let gridStep = sheetHeight / CurlPose.gridHeight
         let theta = pose.theta * .pi / 180
         let rotation = pose.rotation * .pi / 180
-        var u = CurlUniforms(stage.uniforms(rise: sheetWidth * max(sin(rotation), cos(theta))))
+        var u = CurlUniforms()
+        u.stage = stage.uniforms(
+            rise: sheetWidth * max(sin(rotation), cos(theta)), hasSilhouette: hasSilhouette
+        )
         u.theta = theta
         u.apexY = pose.apexY * gridStep
         u.rotation = rotation
@@ -290,50 +259,5 @@ struct CurlTrajectory: CurlLeaf {
         guard theta > at50 else { return reach * sin(theta) }
         let bendLeft = (.pi / 2 - theta) / (.pi / 2 - at50)
         return reach * sin(at50) / max(bendLeft, 1e-6)
-    }
-}
-
-extension CurlTrajectory {
-    /// The trajectory of one turn on a container of `sizePoints`.
-    init(
-        sizePoints: CGSize, isSpread: Bool, forward: Bool,
-        paper: (r: Float, g: Float, b: Float), configuration: PageCurlConfiguration
-    ) {
-        self.init(
-            stage: CurlStage(
-                sizePoints: sizePoints, isSpread: isSpread, forward: forward,
-                paper: paper, configuration: configuration
-            ),
-            configuration: configuration
-        )
-    }
-}
-
-extension CurlUniforms {
-    init(_ stage: StageUniforms) {
-        self.init()
-        width = stage.width
-        height = stage.height
-        eyeDistance = stage.eyeDistance
-        direction = stage.direction
-        originX = stage.originX
-        halfWidth = stage.halfWidth
-        isSingle = stage.isSingle
-        backMix = stage.backMix
-        paperR = stage.paperR
-        paperG = stage.paperG
-        paperB = stage.paperB
-        shadowStrength = stage.shadowStrength
-        shadowShiftX = stage.shadowShiftX
-        shadowShiftY = stage.shadowShiftY
-        shadowSoftening = stage.shadowSoftening
-        shadowMaxWidth = stage.shadowMaxWidth
-        shadowMinimumWidth = stage.shadowMinimumWidth
-        shadowTopLevel = stage.shadowTopLevel
-        lampX = stage.lampX
-        lampY = stage.lampY
-        lampZ = stage.lampZ
-        leafTone = stage.leafTone
-        gutterHalfWidth = stage.gutterHalfWidth
     }
 }

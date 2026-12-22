@@ -30,9 +30,12 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     private var meshes: [LeafMesh] = []
     private var targets: CurlRenderTargets?
     private var aheadKey: AheadKey?
+    /// The leaf's work being done ahead of a turn.
+    private var leafAhead: (id: AnyHashable, task: Task<Void, Never>)?
 
     private var leaf: CurlLeaf?
-    private var silhouetteSoftness: Float?
+    /// Nil — the turn has no shadow.
+    private var shadowLevels: Int?
     private var scene: CurlScene?
     private var duration: CFTimeInterval = 0
     private var framesPerSecond = 0
@@ -49,7 +52,7 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     private struct AheadKey: Equatable {
         let size: CGSize
         let scale: CGFloat
-        let shadowLevels: Int
+        let shadowLevels: Int?
         let shadowFormat: MTLPixelFormat
     }
 
@@ -302,7 +305,7 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         leafMesh = leafGrid
         outlineMesh = outline
         leaf = kind.init(stage: stage, configuration: configuration)
-        silhouetteSoftness = kind.silhouetteSoftness(configuration)
+        shadowLevels = configuration.shadow.levels
         scene = CurlScene(isSpread: request.isSpread, forward: request.forward)
         duration = configuration.duration
         framesPerSecond = configuration.preferredFramesPerSecond
@@ -316,10 +319,9 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     func prepareAhead(sizePoints: CGSize, scale: CGFloat, configuration: PageCurlConfiguration) {
         guard let device, sizePoints.width > 0, sizePoints.height > 0 else { return }
         let kind = LeafChoice.leaf(for: configuration)
-        if let work = kind.workAhead(sizePoints: sizePoints, configuration: configuration) {
-            Task.detached(priority: .utility) { work() }
-        }
-        let levels = CurlShadowLevels.needed(maxWidth: kind.silhouetteSoftness(configuration) ?? 0)
+        let stages = CurlStage.ahead(sizePoints: sizePoints, configuration: configuration)
+        startLeafWork(kind.workAhead(for: stages, configuration: configuration))
+        let levels = configuration.shadow.levels
         let shadowFormat = CurlShadowTextures.format(channels: kind.look.silhouetteChannels)
         let key = AheadKey(
             size: sizePoints, scale: scale, shadowLevels: levels, shadowFormat: shadowFormat
@@ -329,21 +331,24 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         let handle = MetalHandle(object: device)
         let storage = renderTargetStorage
         let formats = (color: Self.colorFormat, depth: Self.depthFormat, samples: Self.msaaSampleCount)
+        let sheets = stages.map { (width: $0.sheetWidth, height: $0.sheetHeight) }
         Task.detached(priority: .utility) { [weak self] in
             let device = handle.object
-            let width = Float(sizePoints.width)
-            let height = Float(sizePoints.height)
             var meshes: [LeafMesh] = []
-            for sheetWidth in [width / 2, width] {
+            for sheet in sheets {
                 for step in [LeafMeshGeometry.leafStep, LeafMeshGeometry.shadowStep] {
-                    if let mesh = LeafMesh.make(device: device, width: sheetWidth, height: height, step: step) {
+                    if let mesh = LeafMesh.make(
+                        device: device, width: sheet.width, height: sheet.height, step: step
+                    ) {
                         meshes.append(mesh)
                     }
                 }
             }
-            let shadow = CurlShadowTextures.make(
-                device: device, screenPoints: sizePoints, count: levels, format: shadowFormat
-            )
+            let shadow = levels.flatMap {
+                CurlShadowTextures.make(
+                    device: device, screenPoints: sizePoints, count: $0, format: shadowFormat
+                )
+            }
             let targets = CurlRenderTargets.make(
                 device: device,
                 width: Int((sizePoints.width * scale).rounded()),
@@ -360,6 +365,22 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
                 if let targets { self.targets = targets }
             }
         }
+    }
+
+    /// One work at a time: other values cancel the work still running, the same ones let it finish.
+    private func startLeafWork(_ work: LeafWork?) {
+        guard work?.id != leafAhead?.id else { return }
+        leafAhead?.task.cancel()
+        leafAhead = nil
+        guard let work else { return }
+        let run = work.run
+        let task = Task.detached(priority: .utility) { [weak self] in
+            await run()
+            await MainActor.run {
+                if !Task.isCancelled { self?.leafAhead = nil }
+            }
+        }
+        leafAhead = (work.id, task)
     }
 
     /// The grid made ahead for this sheet, or one made now.
@@ -531,13 +552,13 @@ extension PageCurlOverlayView: MTKViewDelegate {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return "no command buffer" }
 
         let device = commandBuffer.device
-        let hasSilhouette = silhouetteSoftness.map {
+        let hasSilhouette = shadowLevels.map {
             shadowPasses.hasTextures(
                 device: device,
                 screenPoints: CGSize(
                     width: CGFloat(leaf.screenHalfWidth * 2), height: CGFloat(leaf.sheetHeight)
                 ),
-                softness: $0, format: leafPipelines.shadow.format
+                count: $0, format: leafPipelines.shadow.format
             )
         } ?? false
         let leafFrame = leaf.frame(
@@ -546,10 +567,10 @@ extension PageCurlOverlayView: MTKViewDelegate {
         guard let constants = device.makeBuffer(
             bytes: leafFrame.constants, length: leafFrame.constants.count * MemoryLayout<Float>.stride
         ) else { return "no buffer for the leaf's constants" }
-        if leafFrame.drawsSilhouette, let silhouetteSoftness {
+        if leafFrame.drawsSilhouette, let shadowLevels {
             guard shadowPasses.encode(
                 into: commandBuffer, pipelines: leafPipelines.shadow, constants: constants,
-                softness: silhouetteSoftness, outlineMesh: outlineMesh
+                count: shadowLevels, outlineMesh: outlineMesh
             ) else { return "silhouette not encoded" }
         }
 
@@ -584,7 +605,7 @@ extension PageCurlOverlayView: MTKViewDelegate {
             leaf.tables, length: leaf.tables.count * MemoryLayout<Float>.stride, index: 2
         )
         // Without a silhouette the shaders read none of these, but every slot must be bound.
-        let shadowLevels = leafFrame.drawsSilhouette
+        let silhouette = leafFrame.drawsSilhouette
             ? shadowPasses.levels
             : Array(repeating: currentTexture, count: CurlShadowLevels.count)
         for (step, state) in leafPipelines.steps {
@@ -592,7 +613,7 @@ extension PageCurlOverlayView: MTKViewDelegate {
             encoder.setDepthStencilState(step.isOverlay ? pipelines.overlayDepth : pipelines.depth)
             switch step.content {
             case .pages:
-                encoder.setFragmentTextures(shadowLevels, range: 1..<(1 + CurlShadowLevels.count))
+                encoder.setFragmentTextures(silhouette, range: 1..<(1 + CurlShadowLevels.count))
                 for background in scene.backgrounds {
                     encoder.setVertexBuffer(quadBuffers[background.quad], offset: 0, index: 0)
                     encoder.setFragmentTexture(texture(background.snapshot), index: 0)
@@ -606,7 +627,7 @@ extension PageCurlOverlayView: MTKViewDelegate {
                 encoder.setFragmentBytes(&leafBands, length: MemoryLayout<SIMD2<Float>>.size, index: 3)
                 encoder.setFragmentTexture(texture(scene.leafFace), index: 0)
                 encoder.setFragmentTexture(texture(scene.leafBack), index: 1)
-                encoder.setFragmentTextures(shadowLevels, range: 2..<(2 + CurlShadowLevels.count))
+                encoder.setFragmentTextures(silhouette, range: 2..<(2 + CurlShadowLevels.count))
                 encoder.drawIndexedPrimitives(
                     type: .triangle,
                     indexCount: leafMesh.indexCount,

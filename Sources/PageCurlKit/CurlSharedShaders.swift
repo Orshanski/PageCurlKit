@@ -9,8 +9,10 @@ using namespace metal;
 struct LeafStage {
     float width;        // sheet width, pt
     float height;       // sheet and screen height, pt
+    float eyeX;         // the eye's place on the screen, pt
+    float eyeY;
     float eyeDistance;  // pt
-    float direction;    // +1 — the leaf moves left of its edge; −1 — mirrored
+    float direction;   // +1 — the leaf moves left of its edge; −1 — mirrored
     float originX;      // screen x of the leaf axis: spine (spread) or left edge
     float halfWidth;    // half the SCREEN width, pt
     float isSingle;
@@ -39,24 +41,39 @@ constant int gutterSamples = \(PageLight.bandSamples);
 constant int gutterLeftStart = \(PageLight.leftBandStart);
 constant int gutterRightStart = \(PageLight.rightBandStart);
 
-static float lookUp(constant float *table, int start, int count, float share) {
+// A share of an evenly sampled table falls `f` of the way from sample `i` to the next one.
+struct TablePlace {
+    int i;
+    float f;
+};
+
+static TablePlace tablePlace(float share, int count) {
     float f = clamp(share, 0.0, 1.0) * float(count - 1);
     int i = min(int(f), count - 2);
-    return mix(table[start + i], table[start + i + 1], f - float(i));
+    return { i, f - float(i) };
 }
 
-static float gutterAt(
-    float d, int start, thread const LeafStage &s, constant float *table, float outside
-) {
+static float lookUp(constant float *table, int start, int count, float share) {
+    TablePlace at = tablePlace(share, count);
+    return mix(table[start + at.i], table[start + at.i + 1], at.f);
+}
+
+static float gutterAt(float d, int start, thread const LeafStage &s, constant float *table) {
     if (s.gutterHalfWidth <= 0.0 || d >= s.gutterHalfWidth) {
-        return outside;
+        return 1.0;
     }
     return lookUp(table, start, gutterSamples, d / s.gutterHalfWidth);
 }
 
+// The cosine between the normal and the way to the lamp, times the normal's length.
+static float towardLamp(float3 normal, thread const LeafStage &s) {
+    return dot(normal, float3(s.lampX, s.lampY, s.lampZ));
+}
+
 static float lampTone(float3 normal, thread const LeafStage &s, constant float *table) {
-    float cosine = dot(normal, float3(s.lampX, s.lampY, s.lampZ));
-    return lookUp(table, 0, toneSamples, (cosine - lowestCosine) / (s.lampZ - lowestCosine));
+    return lookUp(
+        table, 0, toneSamples, (towardLamp(normal, s) - lowestCosine) / (s.lampZ - lowestCosine)
+    );
 }
 
 // Half a step of noise hides the steps of 8-bit output on smooth grey.
@@ -75,27 +92,38 @@ static float4 toned(float4 color, float tone, float2 pixel) {
 // A point of the leaf is given as x across the screen away from the spine, y down, z toward the
 // reader.
 
+// The place straight under the point, in screen points.
+static float2 under(float3 p, thread const LeafStage &s) {
+    return float2(s.originX + s.direction * p.x, p.y);
+}
+
+// Screen points to clip space.
+static float2 inClip(float2 screen, thread const LeafStage &s) {
+    return float2(screen.x / s.halfWidth - 1.0, 1.0 - 2.0 * (screen.y / s.height));
+}
+
+static float2 screenSize(thread const LeafStage &s) {
+    return float2(2.0 * s.halfWidth, s.height);
+}
+
 // Where the lamp's ray through the point meets the page, in screen points.
 static float2 lampPlace(float3 p, thread const LeafStage &s) {
-    return float2(s.originX + s.direction * p.x, p.y)
-        + p.z * float2(s.shadowShiftX, s.shadowShiftY);
+    return under(p, s) + p.z * float2(s.shadowShiftX, s.shadowShiftY);
 }
 
 static float4 onPage(float2 page, thread const LeafStage &s) {
-    return float4(page.x / s.halfWidth - 1.0, 1.0 - 2.0 * (page.y / s.height), 0.0, 1.0);
+    return float4(inClip(page, s), 0.0, 1.0);
 }
 
-// The eye is above the screen centre; points on the screen plane stay where they are.
+// Points on the screen plane stay where they are.
 static float2 seenAt(float3 p, thread const LeafStage &s) {
-    float2 screen = float2(s.originX + s.direction * p.x, p.y);
-    float2 centre = float2(s.halfWidth, 0.5 * s.height);
-    return centre + (screen - centre) * (s.eyeDistance / (s.eyeDistance - p.z));
+    float2 eye = float2(s.eyeX, s.eyeY);
+    return eye + (under(p, s) - eye) * (s.eyeDistance / (s.eyeDistance - p.z));
 }
 
 static float4 onScreen(float2 screen, float height, thread const LeafStage &s) {
     return float4(
-        screen.x / s.halfWidth - 1.0,
-        1.0 - 2.0 * (screen.y / s.height),
+        inClip(screen, s),
         // The flat leaf sits just above the background against z-fighting.
         clamp(height / (2.0 * s.width) + 0.002, 0.0, 0.999),
         1.0
@@ -173,7 +201,7 @@ static float leafBand(
     // lands on the other one.
     bool onLeftPage = isFront == (s.direction < 0.0);
     int start = onLeftPage ? gutterLeftStart : gutterRightStart;
-    return hasBand ? gutterAt(x, start, s, table, 1.0) : 1.0;
+    return hasBand ? gutterAt(x, start, s, table) : 1.0;
 }
 
 struct BlurVaryings {
@@ -272,9 +300,9 @@ static float pageBand(
     if (spineBand <= 0.5) {
         return 1.0;
     }
-    float x = uv.x * 2.0 * s.halfWidth;
+    float x = uv.x * screenSize(s).x;
     int start = x < s.halfWidth ? gutterLeftStart : gutterRightStart;
-    return gutterAt(abs(x - s.halfWidth), start, s, table, 1.0);
+    return gutterAt(abs(x - s.halfWidth), start, s, table);
 }
 
 """

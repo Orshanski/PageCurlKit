@@ -60,7 +60,7 @@ final class CurlSceneTests: XCTestCase {
                 // other half is background and must be the current spread too.
                 guard isSpread else { continue }
                 let leafHalf: BackgroundQuad =
-                    CurlTrajectory.direction(isSpread: isSpread, forward: forward) > 0 ? .right : .left
+                    CurlStage.direction(isSpread: isSpread, forward: forward) > 0 ? .right : .left
                 let visible = scene.backgrounds.filter { $0.quad != leafHalf }
                 XCTAssertEqual(visible.map(\.snapshot), [.current], "forward \(forward): the half beside the leaf")
             }

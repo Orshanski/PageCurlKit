@@ -43,6 +43,14 @@ enum CurlShadowLevels {
     }
 }
 
+extension CurlShadowStyle {
+    /// How many levels of the leaf's silhouette the shadow is read from; nil — the shadow is off and
+    /// no silhouette is needed.
+    var levels: Int? {
+        isEnabled ? CurlShadowLevels.needed(maxWidth: Float(maxWidth)) : nil
+    }
+}
+
 /// The leaf's silhouette, drawn before each frame and blurred into levels of growing softness. What
 /// the silhouette is and what it is for, the leaf's shaders decide.
 @MainActor
@@ -110,9 +118,8 @@ final class CurlShadowPasses {
 
     /// False — the textures could not be made and the frame goes without a silhouette.
     func hasTextures(
-        device: MTLDevice, screenPoints: CGSize, softness: Float, format: MTLPixelFormat
+        device: MTLDevice, screenPoints: CGSize, count: Int, format: MTLPixelFormat
     ) -> Bool {
-        let count = CurlShadowLevels.needed(maxWidth: softness)
         if textures?.fits(screenPoints: screenPoints, count: count, format: format) != true {
             // Normally made ahead; a size or width not seen before is made here.
             curlLog.notice("shadow levels made during a turn")
@@ -126,10 +133,9 @@ final class CurlShadowPasses {
     /// Encodes the outline and the blur; false — an encoder could not be made.
     func encode(
         into commandBuffer: MTLCommandBuffer, pipelines: Pipelines, constants: MTLBuffer,
-        softness: Float, outlineMesh: LeafMesh
+        count: Int, outlineMesh: LeafMesh
     ) -> Bool {
         guard let textures else { return false }
-        let count = CurlShadowLevels.needed(maxWidth: softness)
 
         func pass(_ target: MTLTexture) -> MTLRenderCommandEncoder? {
             let descriptor = MTLRenderPassDescriptor()

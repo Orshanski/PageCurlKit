@@ -8,6 +8,7 @@ enum LeafEdgeStrips {
 // The leaf of RollingLeafTrajectory: a cone whose cross-section is the fold of a paper sheet.
 let rollingLeafShaders = curlSharedShaders + """
 constant int rollSteps = \(RollingLeafSurface.steps);
+constant float shortestSpan = \(RollingLeafSurface.shortestSpan);
 
 // Laid out by RollingLeafTrajectory and RollingLeafSurface.
 struct RollingLeaf {
@@ -47,13 +48,11 @@ static RollPoint rollPoint(float2 sheet, constant RollingLeaf &r) {
     float distance = precise::sqrt((r.apexDistance + a) * (r.apexDistance + a) + b * b);
     float beyond = (2.0 * r.apexDistance * a + a * a + b * b) / (distance + r.apexDistance);
     float angle = precise::atan2(b, r.apexDistance + a);
-    float place = r.span > 1e-6
-        ? min(angle / r.tangent / r.span, 1.0) * float(rollSteps)
-        : 0.0;
-    int i = min(int(place), rollSteps - 1);
-    float f = place - float(i);
-    float3 way = mix(float3(r.travelled[i]), float3(r.travelled[i + 1]), f);
-    float3 direction = mix(float3(r.directions[i]), float3(r.directions[i + 1]), f);
+    TablePlace at = tablePlace(
+        r.span > shortestSpan ? angle / r.tangent / r.span : 0.0, rollSteps + 1
+    );
+    float3 way = mix(float3(r.travelled[at.i]), float3(r.travelled[at.i + 1]), at.f);
+    float3 direction = mix(float3(r.directions[at.i]), float3(r.directions[at.i + 1]), at.f);
     float3 ruling = along + r.tangent * way;
     float past = max(angle - r.span * r.tangent, 0.0);
     float sinPast = precise::sin(past);
@@ -97,7 +96,7 @@ vertex RollVaryings roll_leaf_vertex(
     out.backUV = leaf.backUV;
     out.sheet = leaf.sheet;
     out.normal = leaf.normal;
-    out.lampUV = lampPlace(point.place, s) / float2(2.0 * s.halfWidth, s.height);
+    out.lampUV = lampPlace(point.place, s) / screenSize(s);
     return out;
 }
 
@@ -165,8 +164,9 @@ fragment float4 roll_shadow_fragment(
     if (in.height <= 0.3) {
         discard_fragment();
     }
+    LeafStage s = r.stage;
     float2 cover = float2(1.0, in.height);
-    bool turnedAway = dot(in.normal, float3(r.stage.lampX, r.stage.lampY, r.stage.lampZ)) < 0.0;
+    bool turnedAway = towardLamp(in.normal, s) < 0.0;
     return float4(cover, turnedAway ? cover : float2(0.0));
 }
 
@@ -181,7 +181,7 @@ struct EdgeVaryings {
 
 // Whether the eye sees the leaf's face at this point.
 static float facing(RollPoint point, thread const LeafStage &s) {
-    float3 eye = float3(s.direction * (s.halfWidth - s.originX), 0.5 * s.height, s.eyeDistance);
+    float3 eye = float3(s.direction * (s.eyeX - s.originX), s.eyeY, s.eyeDistance);
     return dot(point.normal, eye - point.place);
 }
 
