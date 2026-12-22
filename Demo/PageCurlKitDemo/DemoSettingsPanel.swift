@@ -1,13 +1,15 @@
 import UIKit
 import PageCurlKit
 
-/// Sliders for tuning the curl. Changes go to the live controller configuration and apply from the
-/// next turn.
+/// Sliders for tuning the curl, a tab for each kind of turn. Changes go to the live controller
+/// configuration and apply from the next turn.
 @MainActor
 final class DemoSettingsPanel: UIView {
 
-    var configuration: (() -> PageCurlConfiguration)?
+    private var settings = DemoCurlSettings()
     var onChange: ((PageCurlConfiguration) -> Void)?
+    /// The values are not being dragged any more.
+    var onSettled: (() -> Void)?
 
     private struct SliderRow {
         let title: String
@@ -16,12 +18,29 @@ final class DemoSettingsPanel: UIView {
         let write: (inout PageCurlConfiguration, Float) -> Void
     }
 
-    private let rows: [SliderRow] = [
-        SliderRow(
-            title: "Duration, s", range: 0.15...10,
-            read: { Float($0.duration) },
-            write: { $0.duration = CFTimeInterval($1) }
-        ),
+    private static let durationRow = SliderRow(
+        title: "Duration, s", range: 0.15...10,
+        read: { Float($0.duration) },
+        write: { $0.duration = CFTimeInterval($1) }
+    )
+
+    private static let lampAngleRow = SliderRow(
+        title: "Lamp angle, ° (0 right, 90 top)", range: 0...360,
+        read: { Float($0.lampAngle) },
+        write: { $0.lampAngle = CGFloat($1) }
+    )
+
+    private static let rollingLeafRows: [SliderRow] = [
+        durationRow,
+        rollingLeafRow("Bend radius, sheet widths", 0.08...0.4, \.bendRadius),
+        rollingLeafRow("Arc depth, sheet heights", 0...0.3, \.arcDepth),
+        lampAngleRow,
+        rollingLeafRow("Edge line width, pt", 0...4, \.edgeLineWidth),
+        rollingLeafRow("Edge line darkness", 0...1, \.edgeLineDarkness),
+    ]
+
+    private static let coneRows: [SliderRow] = [
+        durationRow,
         SliderRow(
             title: "Cone (−1 bottom · 0 cylinder · +1 top)", range: -1...1,
             read: { Float($0.coneShare) },
@@ -37,11 +56,7 @@ final class DemoSettingsPanel: UIView {
             read: { Float($0.eyeDistance) },
             write: { $0.eyeDistance = CGFloat($1) }
         ),
-        SliderRow(
-            title: "Lamp angle, ° (from the right, counter-clockwise)", range: 0...360,
-            read: { Float($0.lampAngle) },
-            write: { $0.lampAngle = CGFloat($1) }
-        ),
+        lampAngleRow,
         SliderRow(
             title: "Lamp elevation, ° (90 straight above)", range: 5...90,
             read: { Float($0.lampElevation) },
@@ -63,8 +78,19 @@ final class DemoSettingsPanel: UIView {
         ),
     ]
 
-    private var sliders: [UISlider] = []
-    private var valueLabels: [UILabel] = []
+    @MainActor
+    private struct TabContent {
+        let rows: [SliderRow]
+        let stack = UIStackView()
+        var sliders: [UISlider] = []
+        var valueLabels: [UILabel] = []
+    }
+
+    private var tabs: [DemoCurlSettings.Tab: TabContent] = [
+        .cone: TabContent(rows: coneRows),
+        .rollingLeaf: TabContent(rows: rollingLeafRows),
+    ]
+    private let tabControl = UISegmentedControl(items: DemoCurlSettings.Tab.allCases.map(\.title))
     private let framesControl = UISegmentedControl(items: ["Auto", "60", "120"])
 
     private static func shadowRow(
@@ -74,6 +100,23 @@ final class DemoSettingsPanel: UIView {
             title: title, range: range,
             read: { Float($0.shadow[keyPath: field]) },
             write: { config, value in config.shadow[keyPath: field] = CGFloat(value) }
+        )
+    }
+
+    private static func rollingLeafRow(
+        _ title: String, _ range: ClosedRange<Float>, _ field: WritableKeyPath<RollingLeafStyle, CGFloat>
+    ) -> SliderRow {
+        SliderRow(
+            title: title, range: range,
+            read: { config in
+                guard case .rollingLeaf(let style) = config.motion else { return range.lowerBound }
+                return Float(style[keyPath: field])
+            },
+            write: { config, value in
+                guard case .rollingLeaf(var style) = config.motion else { return }
+                style[keyPath: field] = CGFloat(value)
+                config.motion = .rollingLeaf(style)
+            }
         )
     }
 
@@ -96,11 +139,11 @@ final class DemoSettingsPanel: UIView {
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.alwaysBounceVertical = false
         addSubview(scroll)
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
+        let column = UIStackView()
+        column.axis = .vertical
+        column.spacing = 10
+        column.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(column)
         let content = scroll.contentLayoutGuide
         // The panel is as tall as its rows until the screen runs out; then the rows scroll.
         let fitsRows = scroll.heightAnchor.constraint(equalTo: content.heightAnchor)
@@ -110,16 +153,37 @@ final class DemoSettingsPanel: UIView {
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
-            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
+            column.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            column.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            column.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            column.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+            column.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
             fitsRows,
             widthAnchor.constraint(equalToConstant: 340),
         ])
 
-        for (index, row) in rows.enumerated() {
+        tabControl.selectedSegmentTintColor = .systemBlue
+        tabControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
+        tabControl.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
+        column.addArrangedSubview(tabControl)
+        for tab in DemoCurlSettings.Tab.allCases {
+            addSliders(to: tab)
+            if let content = tabs[tab] { column.addArrangedSubview(content.stack) }
+        }
+        if let cone = tabs[.cone] { addConeControls(to: cone.stack) }
+
+        let reset = UIButton(type: .system)
+        reset.setTitle("Reset to defaults", for: .normal)
+        reset.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        reset.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
+        column.addArrangedSubview(reset)
+    }
+
+    private func addSliders(to tab: DemoCurlSettings.Tab) {
+        guard var content = tabs[tab] else { return }
+        content.stack.axis = .vertical
+        content.stack.spacing = 10
+        for (index, row) in content.rows.enumerated() {
             let title = UILabel()
             title.text = row.title
             title.font = .systemFont(ofSize: 13, weight: .medium)
@@ -129,7 +193,7 @@ final class DemoSettingsPanel: UIView {
             value.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
             value.textColor = UIColor(white: 1, alpha: 0.7)
             value.textAlignment = .right
-            valueLabels.append(value)
+            content.valueLabels.append(value)
 
             let header = UIStackView(arrangedSubviews: [title, value])
             header.axis = .horizontal
@@ -139,12 +203,18 @@ final class DemoSettingsPanel: UIView {
             slider.maximumValue = row.range.upperBound
             slider.tag = index
             slider.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
-            sliders.append(slider)
+            slider.addTarget(
+                self, action: #selector(sliderReleased), for: [.touchUpInside, .touchUpOutside, .touchCancel]
+            )
+            content.sliders.append(slider)
 
-            stack.addArrangedSubview(header)
-            stack.addArrangedSubview(slider)
+            content.stack.addArrangedSubview(header)
+            content.stack.addArrangedSubview(slider)
         }
+        tabs[tab] = content
+    }
 
+    private func addConeControls(to stack: UIStackView) {
         let shadowTitle = UILabel()
         shadowTitle.text = "Leaf shadow"
         shadowTitle.font = .systemFont(ofSize: 13, weight: .medium)
@@ -214,12 +284,6 @@ final class DemoSettingsPanel: UIView {
             stack.addArrangedSubview(header)
             stack.addArrangedSubview(slider)
         }
-
-        let reset = UIButton(type: .system)
-        reset.setTitle("Reset to defaults", for: .normal)
-        reset.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
-        reset.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
-        stack.addArrangedSubview(reset)
     }
 
     @available(*, unavailable)
@@ -228,10 +292,14 @@ final class DemoSettingsPanel: UIView {
     }
 
     func reload() {
-        guard let config = configuration?() else { return }
-        for (index, row) in rows.enumerated() {
-            sliders[index].value = row.read(config)
-            valueLabels[index].text = String(format: "%.2f", row.read(config))
+        let config = settings.configuration
+        tabControl.selectedSegmentIndex = settings.tab.rawValue
+        for (tab, content) in tabs { content.stack.isHidden = tab != settings.tab }
+        if let open = tabs[settings.tab] {
+            for (index, row) in open.rows.enumerated() {
+                open.sliders[index].value = row.read(config)
+                open.valueLabels[index].text = String(format: "%.2f", row.read(config))
+            }
         }
         coneReturnSwitch.isOn = config.coneReturnsAfterRelease
         shadowSwitch.isOn = config.shadow.isEnabled
@@ -252,59 +320,66 @@ final class DemoSettingsPanel: UIView {
         spineWidthLabel.text = String(format: "%.0f", spineWidthSlider.value)
     }
 
+    private func change(_ edit: (inout PageCurlConfiguration) -> Void) {
+        edit(&settings.configuration)
+        onChange?(settings.configuration)
+    }
+
+    @objc private func tabChanged() {
+        guard let tab = DemoCurlSettings.Tab(rawValue: tabControl.selectedSegmentIndex) else { return }
+        settings.tab = tab
+        onChange?(settings.configuration)
+        onSettled?()
+        reload()
+    }
+
+    @objc private func sliderReleased() {
+        onSettled?()
+    }
+
     @objc private func spineChanged() {
-        guard var config = configuration?() else { return }
+        var style: SpineShadowStyle?
         if spineSwitch.isOn {
-            var style = SpineShadowStyle()
-            style.width = CGFloat(spineWidthSlider.value)
-            style.lampInfluence = CGFloat(spineLampSlider.value)
-            config.spineShadow = style
-        } else {
-            config.spineShadow = nil
+            var on = SpineShadowStyle()
+            on.width = CGFloat(spineWidthSlider.value)
+            on.lampInfluence = CGFloat(spineLampSlider.value)
+            style = on
         }
         spineWidthSlider.isEnabled = spineSwitch.isOn
         spineLampSlider.isEnabled = spineSwitch.isOn
         spineWidthLabel.text = String(format: "%.0f", spineWidthSlider.value)
         spineLampLabel.text = String(format: "%.2f", spineLampSlider.value)
-        onChange?(config)
+        change { $0.spineShadow = style }
     }
 
     @objc private func sliderChanged(_ slider: UISlider) {
-        guard var config = configuration?() else { return }
-        let row = rows[slider.tag]
-        row.write(&config, slider.value)
-        valueLabels[slider.tag].text = String(format: "%.2f", slider.value)
-        onChange?(config)
+        guard let open = tabs[settings.tab] else { return }
+        open.valueLabels[slider.tag].text = String(format: "%.2f", slider.value)
+        change { open.rows[slider.tag].write(&$0, slider.value) }
     }
 
     @objc private func shadowChanged() {
-        guard var config = configuration?() else { return }
-        config.shadow.isEnabled = shadowSwitch.isOn
-        onChange?(config)
+        change { $0.shadow.isEnabled = shadowSwitch.isOn }
         reload()
     }
 
     @objc private func toneChanged() {
-        guard var config = configuration?() else { return }
-        config.leafTone = toneSwitch.isOn ? PageCurlConfiguration().leafTone : 0
-        onChange?(config)
+        change { $0.leafTone = toneSwitch.isOn ? PageCurlConfiguration().leafTone : 0 }
         reload()
     }
 
     @objc private func coneReturnChanged() {
-        guard var config = configuration?() else { return }
-        config.coneReturnsAfterRelease = coneReturnSwitch.isOn
-        onChange?(config)
+        change { $0.coneReturnsAfterRelease = coneReturnSwitch.isOn }
     }
 
     @objc private func framesChanged() {
-        guard var config = configuration?() else { return }
-        config.preferredFramesPerSecond = [0, 60, 120][framesControl.selectedSegmentIndex]
-        onChange?(config)
+        change { $0.preferredFramesPerSecond = [0, 60, 120][framesControl.selectedSegmentIndex] }
     }
 
     @objc private func resetTapped() {
-        onChange?(PageCurlConfiguration())
+        settings.resetTab()
+        onChange?(settings.configuration)
+        onSettled?()
         reload()
     }
 }

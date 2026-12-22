@@ -38,8 +38,9 @@ final class DemoReaderViewController: UIViewController {
         tap.delegate = self
         view.addGestureRecognizer(tap)
 
-        settingsPanel.configuration = { [weak self] in
-            self?.curl?.configuration ?? PageCurlConfiguration()
+        settingsPanel.onSettled = { [weak self] in
+            // The next turn finds what it needs for the new values ready.
+            self?.curl?.prefetch()
         }
         settingsPanel.onChange = { [weak self] config in
             guard let self, let curl = self.curl else { return }
