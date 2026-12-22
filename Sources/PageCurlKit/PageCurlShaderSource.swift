@@ -165,6 +165,13 @@ fragment float4 background_fragment(
     constant float *table [[buffer(2)]],
     constant float &spineBand [[buffer(3)]]
 ) {
-    return pageColor(in, stageOf(u), tex, shadowLevels, table, spineBand);
+    LeafStage s = stageOf(u);
+    // Where the spine's band and the leaf's shadow meet, the darker of the two: both are the same
+    // shadow, so the spine does not jump when the leaf lifts.
+    float tone = min(
+        pageBand(in.uv, s, table, spineBand),
+        shadowTone(in.uv, float2(1.0, 0.0), s, shadowLevels)
+    );
+    return toned(tex.sample(snapshotSampler, in.uv), tone, in.position.xy);
 }
 """

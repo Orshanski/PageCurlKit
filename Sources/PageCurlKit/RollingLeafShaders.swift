@@ -113,11 +113,11 @@ fragment float4 roll_leaf_fragment(
 ) {
     LeafStage s = r.stage;
     float4 c = leafColor(in.faceUV, in.backUV, isFront, s, faceTex, backTex);
-    float tone = leafBand(in.sheet.x, isFront, s, table, spineBand);
-    if (isFront && s.shadowStrength > 0.0) {
-        tone = min(tone, 1.0 - shadowAt(in.lampUV, float2(0.0, 1.0), s, shadowLevels));
+    float tone = leafBand(in.sheet.x, isFront, s, table, spineBand)
+        * leafTone(in.normal, isFront, s, table);
+    if (isFront) {
+        tone *= shadowTone(in.lampUV, float2(0.0, 1.0), s, shadowLevels);
     }
-    tone *= leafTone(in.normal, isFront, s, table);
     return toned(c, tone, in.position.xy);
 }
 
@@ -130,7 +130,10 @@ fragment float4 roll_page_fragment(
     constant float &spineBand [[buffer(3)]]
 ) {
     LeafStage s = r.stage;
-    return pageColor(in, s, tex, shadowLevels, table, spineBand);
+    // The shadow is wide and even here, so the spine shows in it only when it is darker still.
+    float tone = pageBand(in.uv, s, table, spineBand)
+        * shadowTone(in.uv, float2(1.0, 0.0), s, shadowLevels);
+    return toned(tex.sample(snapshotSampler, in.uv), tone, in.position.xy);
 }
 
 // The leaf moved along the lamp's ray onto the page: red and green — covered and the leaf's height,

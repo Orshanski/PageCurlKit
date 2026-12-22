@@ -241,6 +241,14 @@ static float shadowAt(
     return s.shadowStrength * dot(caster, cover);
 }
 
+// What the shadow leaves of the paper's brightness.
+static float shadowTone(
+    float2 uv, float2 caster, thread const LeafStage &s,
+    array<texture2d<float>, shadowLevelCount> levels
+) {
+    return s.shadowStrength > 0.0 ? 1.0 - shadowAt(uv, caster, s, levels) : 1.0;
+}
+
 struct BackgroundVaryings {
     float4 position [[position]];
     float2 uv;
@@ -257,24 +265,16 @@ vertex BackgroundVaryings background_vertex(
     return out;
 }
 
-// A page lying under the leaf, with the spine's band and the leaf's shadow.
-static float4 pageColor(
-    BackgroundVaryings in, thread const LeafStage &s, texture2d<float> tex,
-    array<texture2d<float>, shadowLevelCount> shadowLevels, constant float *table, float spineBand
+// The spine's band on a page lying under the leaf.
+static float pageBand(
+    float2 uv, thread const LeafStage &s, constant float *table, float spineBand
 ) {
-    float4 c = tex.sample(snapshotSampler, in.uv);
-    float tone = 1.0;
-    if (s.gutterHalfWidth > 0.0 && spineBand > 0.5) {
-        float x = in.uv.x * 2.0 * s.halfWidth;
-        int start = x < s.halfWidth ? gutterLeftStart : gutterRightStart;
-        tone = gutterAt(abs(x - s.halfWidth), start, s, table, 1.0);
+    if (spineBand <= 0.5) {
+        return 1.0;
     }
-    if (s.shadowStrength > 0.0) {
-        // Where the spine's band and the leaf's shadow meet, the darker of the two: both are the
-        // same shadow, so the spine does not jump when the leaf lifts.
-        tone = min(tone, 1.0 - shadowAt(in.uv, float2(1.0, 0.0), s, shadowLevels));
-    }
-    return toned(c, tone, in.position.xy);
+    float x = uv.x * 2.0 * s.halfWidth;
+    int start = x < s.halfWidth ? gutterLeftStart : gutterRightStart;
+    return gutterAt(abs(x - s.halfWidth), start, s, table, 1.0);
 }
 
 """
