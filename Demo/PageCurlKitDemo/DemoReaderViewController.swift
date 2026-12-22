@@ -65,6 +65,7 @@ final class DemoReaderViewController: UIViewController {
             // The spine band follows the lamp and the shadow's strength too.
             for spread in layouts.flatMap(\.spreads.values) { applySpineShadow(config, to: spread) }
         }
+        settingsPanel.deepestArc = { [weak self] in self?.deepestArc($0) }
         settingsPanel.isHidden = true
         view.addSubview(settingsPanel)
 
@@ -90,6 +91,15 @@ final class DemoReaderViewController: UIViewController {
             settingsPanel.reload()
         }
         settingsPanel.isHidden.toggle()
+    }
+
+    /// Of the whole screen held either way, so that turning the device or resizing the window does not
+    /// move the slider's end.
+    private func deepestArc(_ configuration: PageCurlConfiguration) -> CGFloat? {
+        guard let screen = view.window?.windowScene?.screen.bounds.size else { return nil }
+        return [screen, CGSize(width: screen.height, height: screen.width)].compactMap {
+            configuration.deepestArc(sizePoints: $0, isSpread: Self.pagesPerSpread(in: $0) == 2)
+        }.min()
     }
 
     override func viewDidLayoutSubviews() {

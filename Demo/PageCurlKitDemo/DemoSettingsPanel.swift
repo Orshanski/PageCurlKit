@@ -11,10 +11,14 @@ final class DemoSettingsPanel: UIView {
     var onChange: ((PageCurlConfiguration) -> Void)?
     /// The values are not being dragged any more.
     var onSettled: (() -> Void)?
+    /// The deepest arc this device has room for with these values; nil — they have no arc.
+    var deepestArc: ((PageCurlConfiguration) -> CGFloat?)?
 
     private struct SliderRow {
         let title: String
         let range: ClosedRange<Float>
+        /// The slider stops at the deepest arc even if its range goes on.
+        var isArcDepth = false
         let read: (PageCurlConfiguration) -> Float
         let write: (inout PageCurlConfiguration, Float) -> Void
     }
@@ -34,7 +38,7 @@ final class DemoSettingsPanel: UIView {
     private static let rollingLeafRows: [SliderRow] = [
         durationRow,
         rollingLeafRow("Bend radius, sheet widths", 0.08...0.4, \.bendRadius),
-        rollingLeafRow("Arc depth, sheet heights", 0...0.3, \.arcDepth),
+        rollingLeafRow("Arc depth, sheet heights", 0...0.3, \.arcDepth, isArcDepth: true),
         lampAngleRow,
         rollingLeafRow("Edge line width, pt", 0...4, \.edgeLineWidth),
         rollingLeafRow("Edge line darkness", 0...1, \.edgeLineDarkness),
@@ -105,10 +109,11 @@ final class DemoSettingsPanel: UIView {
     }
 
     private static func rollingLeafRow(
-        _ title: String, _ range: ClosedRange<Float>, _ field: WritableKeyPath<RollingLeafStyle, CGFloat>
+        _ title: String, _ range: ClosedRange<Float>, _ field: WritableKeyPath<RollingLeafStyle, CGFloat>,
+        isArcDepth: Bool = false
     ) -> SliderRow {
         SliderRow(
-            title: title, range: range,
+            title: title, range: range, isArcDepth: isArcDepth,
             read: { config in
                 guard case .rollingLeaf(let style) = config.motion else { return range.lowerBound }
                 return Float(style[keyPath: field])
@@ -296,15 +301,11 @@ final class DemoSettingsPanel: UIView {
     }
 
     func reload() {
+        keepArcWithinReach()
         let config = settings.configuration
         tabControl.selectedSegmentIndex = settings.tab.rawValue
         for (tab, content) in tabs { content.stack.isHidden = tab != settings.tab }
-        if let open = tabs[settings.tab] {
-            for (index, row) in open.rows.enumerated() {
-                open.sliders[index].value = row.read(config)
-                open.valueLabels[index].text = String(format: "%.2f", row.read(config))
-            }
-        }
+        showSliderValues()
         coneReturnSwitch.isOn = config.coneReturnsAfterRelease
         shadowSwitch.isOn = config.shadow.isEnabled
         toneSwitch.isOn = config.leafTone > 0
@@ -324,13 +325,34 @@ final class DemoSettingsPanel: UIView {
         spineWidthLabel.text = String(format: "%.0f", spineWidthSlider.value)
     }
 
+    private func showSliderValues() {
+        guard let open = tabs[settings.tab] else { return }
+        for (index, row) in open.rows.enumerated() {
+            let value = row.read(settings.configuration)
+            open.sliders[index].value = value
+            open.valueLabels[index].text = String(format: "%.2f", value)
+        }
+    }
+
+    private func keepArcWithinReach() {
+        guard let open = tabs[settings.tab], let index = open.rows.firstIndex(where: \.isArcDepth),
+              let deepest = deepestArc?(settings.configuration)
+        else { return }
+        let row = open.rows[index]
+        let most = min(Float(deepest), row.range.upperBound)
+        open.sliders[index].maximumValue = most
+        if row.read(settings.configuration) > most { row.write(&settings.configuration, most) }
+    }
+
     private func change(_ edit: (inout PageCurlConfiguration) -> Void) {
         edit(&settings.configuration)
+        keepArcWithinReach()
         onChange?(settings.configuration)
     }
 
     private func settle(_ edit: (inout DemoCurlSettings) -> Void) {
         edit(&settings)
+        keepArcWithinReach()
         onChange?(settings.configuration)
         onSettled?()
         reload()
@@ -362,8 +384,8 @@ final class DemoSettingsPanel: UIView {
 
     @objc private func sliderChanged(_ slider: UISlider) {
         guard let open = tabs[settings.tab] else { return }
-        open.valueLabels[slider.tag].text = String(format: "%.2f", slider.value)
         change { open.rows[slider.tag].write(&$0, slider.value) }
+        showSliderValues()
     }
 
     @objc private func shadowChanged() {

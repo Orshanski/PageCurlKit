@@ -88,6 +88,7 @@ struct RollingLeafSheet: Hashable, Sendable {
     let eye: SIMD3<Double>
     /// Points.
     let bendRadius: Double
+    /// As asked for; the leaf goes no lower than `deepestArc`.
     let arcDepth: Double
 
     init(stage: CurlStage, style: RollingLeafStyle) {
@@ -123,6 +124,24 @@ struct RollingLeafSheet: Hashable, Sendable {
     }
 
     private static let tiltFadeStart = 100 / Double(RollingLeafModel.width)
+    static let sharpestTurn = Double.pi / 4
+
+    /// Where the leaf's top corner is seen; x runs from `width` at the start to `-width` at the end.
+    func corner(rolled: Double, turn: Double) -> SIMD2<Double> {
+        screen(RollingLeafSurface(pose(rolled: rolled, turn: turn), sheet: self).point(width, 0))
+    }
+
+    /// How far down the sharpest turn brings the corner half way across, where an arc is lowest.
+    /// Points.
+    var deepestArc: Double {
+        var before = 0.0
+        var after = path
+        for _ in 0..<20 {
+            let middle = (before + after) / 2
+            if corner(rolled: middle, turn: Self.sharpestTurn).x > 0 { before = middle } else { after = middle }
+        }
+        return max(corner(rolled: (before + after) / 2, turn: Self.sharpestTurn).y, 0)
+    }
 
     /// `seenAt` in the shared shaders, with x counted from the leaf's axis.
     func screen(_ p: SIMD3<Double>) -> SIMD2<Double> {
@@ -231,12 +250,12 @@ struct RollingLeafTurn: Sendable {
     /// `beforeEachPlace` may stop the search by throwing.
     init(sheet: RollingLeafSheet, beforeEachPlace: () throws -> Void) rethrows {
         self.sheet = sheet
+        let arcDepth = min(sheet.arcDepth, sheet.deepestArc)
         // How far below the arc the top corner is.
         func miss(rolled: Double, turn: Double) -> Double {
-            let surface = RollingLeafSurface(sheet.pose(rolled: rolled, turn: turn), sheet: sheet)
-            let corner = sheet.screen(surface.point(sheet.width, 0))
+            let corner = sheet.corner(rolled: rolled, turn: turn)
             let share = min(max((sheet.width - corner.x) / (2 * sheet.width), 0), 1)
-            return corner.y - sheet.arcDepth * sin(.pi * share)
+            return corner.y - arcDepth * sin(.pi * share)
         }
 
         let from = 170 / Double(RollingLeafModel.width) * sheet.width
@@ -246,7 +265,7 @@ struct RollingLeafTurn: Sendable {
             try beforeEachPlace()
             let rolled = from + (to - from) * Double(i) / 69
             var low = 0.0
-            var high = Double.pi / 4
+            var high = RollingLeafSheet.sharpestTurn
             // Near the ends no turn brings the corner to the arc; those places follow their
             // neighbours.
             guard miss(rolled: rolled, turn: high) >= 0 else { continue }
