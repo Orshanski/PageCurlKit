@@ -9,7 +9,9 @@ final class DemoReaderViewController: UIViewController {
     private let pageCount = 8
     private var firstPage = 0
     private var spreadView: UIView?
-    private var spineShadowView: SpineShadowView?
+    /// The whole book laid out for the screen and for the screen turned on its side: nothing is built
+    /// while pages turn.
+    private var layouts: [(size: CGSize, spreads: [UIView])] = []
     private var curl: PageCurlController<DemoReaderViewController>?
     private var lastLaidOutSize: CGSize = .zero
     private let pagesContainer = UIView()
@@ -18,8 +20,10 @@ final class DemoReaderViewController: UIViewController {
 
     private var transitionQueue: Task<Void, Never>?
 
-    private var pagesPerSpread: Int {
-        view.bounds.width > view.bounds.height ? 2 : 1
+    private var pagesPerSpread: Int { Self.pagesPerSpread(in: view.bounds.size) }
+
+    private static func pagesPerSpread(in size: CGSize) -> Int {
+        size.width > size.height ? 2 : 1
     }
 
     let paperColor = UIColor(red: 0.98, green: 0.955, blue: 0.90, alpha: 1)
@@ -46,7 +50,7 @@ final class DemoReaderViewController: UIViewController {
             guard let self, let curl = self.curl else { return }
             curl.configuration = config
             // The spine band follows the lamp and the shadow's strength too.
-            applySpineShadow(config)
+            if let spreadView { applySpineShadow(config, to: spreadView) }
         }
         settingsPanel.isHidden = true
         view.addSubview(settingsPanel)
@@ -80,7 +84,8 @@ final class DemoReaderViewController: UIViewController {
         guard view.bounds.size != lastLaidOutSize else { return }
         lastLaidOutSize = view.bounds.size
         firstPage -= firstPage % pagesPerSpread
-        showSpread()
+        layOutBook()
+        if let spread = spread(firstPage: firstPage) { show(spread) }
         curl?.invalidate()
         curl?.prefetch()
     }
@@ -95,55 +100,76 @@ final class DemoReaderViewController: UIViewController {
         }
     }
 
-    private func showSpread() {
-        spreadView?.removeFromSuperview()
-        let spread = makeSpreadView(firstPage: firstPage, size: view.bounds.size)
-        pagesContainer.insertSubview(spread, at: 0)
-        spreadView = spread
-        spineShadowView = spread.subviews.compactMap { $0 as? SpineShadowView }.first
+    private func layOutBook() {
+        let size = view.bounds.size
+        guard !layouts.contains(where: { $0.size == size }) else { return }
+        layouts = [(size, makeSpreads(size: size))]
+        // After the first page is on screen, so that opening does not wait for it.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, view.bounds.size == size, size.width != size.height else { return }
+            let turned = CGSize(width: size.height, height: size.width)
+            layouts.append((turned, makeSpreads(size: turned)))
+        }
     }
 
-    private func applySpineShadow(_ configuration: PageCurlConfiguration) {
-        guard let spreadView, pagesPerSpread == 2 else { return }
-        guard configuration.spineShadow != nil else {
-            spineShadowView?.removeFromSuperview()
-            spineShadowView = nil
+    private func makeSpreads(size: CGSize) -> [UIView] {
+        stride(from: 0, to: pageCount, by: Self.pagesPerSpread(in: size)).map { firstPage in
+            let spread = makeSpreadView(firstPage: firstPage, size: size)
+            spread.layoutIfNeeded()
+            return spread
+        }
+    }
+
+    private func spread(firstPage: Int) -> UIView? {
+        guard let layout = layouts.first(where: { $0.size == view.bounds.size }) else { return nil }
+        let spread = layout.spreads[firstPage / pagesPerSpread]
+        // The settings may have changed since it was built.
+        if let configuration = curl?.configuration {
+            applySpineShadow(configuration, to: spread)
+        }
+        return spread
+    }
+
+    private func show(_ spread: UIView) {
+        spreadView?.removeFromSuperview()
+        pagesContainer.insertSubview(spread, at: 0)
+        spreadView = spread
+    }
+
+    private func applySpineShadow(_ configuration: PageCurlConfiguration, to spread: UIView) {
+        let existing = spread.subviews.compactMap { $0 as? SpineShadowView }.first
+        guard Self.pagesPerSpread(in: spread.bounds.size) == 2, configuration.spineShadow != nil else {
+            existing?.removeFromSuperview()
             return
         }
-        let shadow = spineShadowView ?? {
+        let shadow = existing ?? {
             let created = SpineShadowView(configuration: configuration)
-            spreadView.addSubview(created)
-            spineShadowView = created
+            spread.addSubview(created)
             return created
         }()
         shadow.configuration = configuration
-        shadow.frame = SpineShadowView.frame(forSpreadBounds: spreadView.bounds, configuration: configuration)
+        shadow.frame = SpineShadowView.frame(forSpreadBounds: spread.bounds, configuration: configuration)
     }
 
     private func makeSpreadView(firstPage: Int, size: CGSize) -> UIView {
         let spread = UIView(frame: CGRect(origin: .zero, size: size))
         spread.backgroundColor = paperColor
-        let capacity = pagesPerSpread
+        let capacity = Self.pagesPerSpread(in: size)
         let pageWidth = size.width / CGFloat(capacity)
         for slot in 0..<capacity {
             let index = firstPage + slot
             guard index < pageCount else { break }
-            let page = makePageView(index: index)
+            let page = makePageView(index: index, size: CGSize(width: pageWidth, height: size.height))
             page.frame = CGRect(
                 x: CGFloat(slot) * pageWidth, y: 0,
                 width: pageWidth, height: size.height
             )
             spread.addSubview(page)
         }
-        if capacity == 2, let configuration = curl?.configuration, configuration.spineShadow != nil {
-            let shadow = SpineShadowView(configuration: configuration)
-            shadow.frame = SpineShadowView.frame(forSpreadBounds: spread.bounds, configuration: configuration)
-            spread.addSubview(shadow)
-        }
         return spread
     }
 
-    private func makePageView(index: Int) -> UIView {
+    private func makePageView(index: Int, size: CGSize) -> UIView {
         let page = UIView()
         page.backgroundColor = paperColor
 
@@ -152,17 +178,22 @@ final class DemoReaderViewController: UIViewController {
         paragraph.firstLineHeadIndent = 24
         paragraph.lineSpacing = 3
         paragraph.hyphenationFactor = 1
+        let font = UIFont(name: "Georgia", size: 19) ?? .systemFont(ofSize: 19)
+        // 138 pt are the margins above and below the text with the page number, 112 pt the side ones.
+        let lines = max(Int((size.height - 138) / (font.lineHeight + paragraph.lineSpacing)), 1)
+        // A letter takes about half the type size, so this is a little more than the page holds.
+        let letters = lines * max(Int((size.width - 112) / (font.pointSize / 2)), 1)
         let body = NSAttributedString(
-            string: Self.pageText(index: index),
+            string: String(Self.pageText(index: index).prefix(letters)),
             attributes: [
-                .font: UIFont(name: "Georgia", size: 19) ?? .systemFont(ofSize: 19),
+                .font: font,
                 .foregroundColor: UIColor(white: 0.1, alpha: 1),
                 .paragraphStyle: paragraph,
             ]
         )
         let text = UILabel()
         text.attributedText = body
-        text.numberOfLines = 0
+        text.numberOfLines = lines
         text.lineBreakMode = .byWordWrapping
         text.translatesAutoresizingMaskIntoConstraints = false
         text.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
@@ -188,7 +219,7 @@ final class DemoReaderViewController: UIViewController {
     }
 
     /// Every page starts at its own paragraph, so neighbouring pages differ while they turn. The text
-    /// is longer than any page: what does not fit is cut off after the last whole line.
+    /// is longer than any page.
     private static func pageText(index: Int) -> String {
         let paragraphs = sampleText.components(separatedBy: "\n")
         let shift = index % paragraphs.count
@@ -243,14 +274,15 @@ extension DemoReaderViewController: PageCurlHost {
     }
 
     func neighbourSpreadView(forward: Bool) -> UIView? {
-        guard let neighbour = neighbourFirstPage(forward: forward) else { return nil }
-        return makeSpreadView(firstPage: neighbour, size: view.bounds.size)
+        neighbourFirstPage(forward: forward).flatMap { spread(firstPage: $0) }
     }
 
     func showTarget(forward: Bool) async -> Bool {
-        guard let neighbour = neighbourFirstPage(forward: forward) else { return false }
+        guard let neighbour = neighbourFirstPage(forward: forward),
+              let spread = spread(firstPage: neighbour)
+        else { return false }
         firstPage = neighbour
-        showSpread()
+        show(spread)
         curl?.prefetch()
         return true
     }
