@@ -74,10 +74,23 @@ struct RollingLeafPose {
     var fold: Double
     /// How much of the bend is already used up at the spine, in bend radii.
     var used: Double
+    /// Length of the bend still ahead, in bend radii.
+    var span: Double
     /// Tilt of the fold line, radians.
     var tilt: Double
     /// Half-opening of the cone the leaf rolls on, radians.
     var opening: Double
+}
+
+/// The way of the leaf's top corner from one side to the other.
+private enum CornerArc {
+    /// How low the corner is after this share of the way, as a share of the arc's depth.
+    static func drop(at share: Double) -> Double {
+        sin(.pi * share)
+    }
+
+    /// The share of the way where `drop` is largest.
+    static let lowest = 0.5
 }
 
 /// The sheet and the way it rolls: all that the corner's path depends on.
@@ -108,19 +121,27 @@ struct RollingLeafSheet: Hashable, Sendable {
     /// the fold gives the whole turn; near the spine the tilt is gone and the cone gives it.
     func pose(rolled: Double, turn: Double) -> RollingLeafPose {
         let used = min(max((rolled - width) / bendRadius, 0), PaperFold.length)
-        let left = PaperFold.length - used
+        let span = PaperFold.length - used
         let start = width * Self.tiltFadeStart
         let u = min(max((rolled - start) / (width - start), 0), 1)
         let tilt = turn / 2 * (1 - u * u * u * (u * (6 * u - 15) + 10))
         // On a tall sheet with a tight bend a wider cone would bring its apex onto the sheet: at the
         // sheet's tight edge at least a tenth of the bend's radius is left.
-        let widest = min(0.9 * 2 * bendRadius * cos(tilt) / height, 0.2)
-        let opening = left > 1e-3 ? atan(min(max((turn - 2 * tilt) / left, -widest), widest)) : 0
+        let widest = min(0.9 * bendRadius / radiusChange(tilt: tilt), 0.2)
+        let opening = span > RollingLeafSurface.shortestSpan
+            ? atan(min(max((turn - 2 * tilt) / span, -widest), widest))
+            : 0
         return RollingLeafPose(
-            fold: max(width - rolled, 0), used: used, tilt: tilt,
+            fold: max(width - rolled, 0), used: used, span: span, tilt: tilt,
             // An opening of zero would put the apex at infinity.
             opening: max(opening, 1e-3)
         )
+    }
+
+    /// Half way down the sheet the bend's radius is `bendRadius` whatever the opening; at the ends of
+    /// the fold line it differs by this much, times the tangent of the opening.
+    func radiusChange(tilt: Double) -> Double {
+        height / cos(tilt) / 2
     }
 
     private static let tiltFadeStart = 100 / Double(RollingLeafModel.width)
@@ -131,14 +152,19 @@ struct RollingLeafSheet: Hashable, Sendable {
         screen(RollingLeafSurface(pose(rolled: rolled, turn: turn), sheet: self).point(width, 0))
     }
 
-    /// How far down the sharpest turn brings the corner half way across, where an arc is lowest.
-    /// Points.
+    /// Which share of the way across the corner has gone.
+    func shareAcross(_ corner: SIMD2<Double>) -> Double {
+        min(max((width - corner.x) / (2 * width), 0), 1)
+    }
+
+    /// How far down the sharpest turn brings the corner where an arc is lowest. Points.
     var deepestArc: Double {
         var before = 0.0
         var after = path
         for _ in 0..<20 {
             let middle = (before + after) / 2
-            if corner(rolled: middle, turn: Self.sharpestTurn).x > 0 { before = middle } else { after = middle }
+            let share = shareAcross(corner(rolled: middle, turn: Self.sharpestTurn))
+            if share < CornerArc.lowest { before = middle } else { after = middle }
         }
         return max(corner(rolled: (before + after) / 2, turn: Self.sharpestTurn).y, 0)
     }
@@ -166,7 +192,6 @@ struct RollingLeafSurface {
     private let across: SIMD3<Double>
     private let apexDistance: Double
     private let tangent: Double
-    /// Length of the bend still ahead, in bend radii.
     private let span: Double
     /// Across the bend: the way travelled from the fold line and the direction there.
     private var travelled: [SIMD3<Double>]
@@ -178,10 +203,9 @@ struct RollingLeafSurface {
         along = SIMD3(sin(pose.tilt), cos(pose.tilt), 0)
         across = SIMD3(cos(pose.tilt), -sin(pose.tilt), 0)
         tangent = tan(pose.opening)
-        // The radius half way down the sheet is the same whatever the opening.
-        let radius = sheet.bendRadius + height / cos(pose.tilt) * tangent / 2
+        let radius = sheet.bendRadius + sheet.radiusChange(tilt: pose.tilt) * tangent
         apexDistance = radius / tangent
-        span = PaperFold.length - pose.used
+        span = pose.span
 
         let slope = PaperFold.slope(at: pose.used)
         let up = SIMD3<Double>(0, 0, 1)
@@ -254,8 +278,7 @@ struct RollingLeafTurn: Sendable {
         // How far below the arc the top corner is.
         func miss(rolled: Double, turn: Double) -> Double {
             let corner = sheet.corner(rolled: rolled, turn: turn)
-            let share = min(max((sheet.width - corner.x) / (2 * sheet.width), 0), 1)
-            return corner.y - arcDepth * sin(.pi * share)
+            return corner.y - arcDepth * CornerArc.drop(at: sheet.shareAcross(corner))
         }
 
         let from = 170 / Double(RollingLeafModel.width) * sheet.width
@@ -310,38 +333,9 @@ struct RollingLeafTurn: Sendable {
     func turn(rolled: Double) -> Double {
         TablePlace(share: rolled / sheet.path, count: Self.samples).value(in: turns)
     }
-}
 
-/// The turns worked out for the last values: finding one takes too long for a frame.
-final class RollingLeafTurnStore: Sendable {
-    static let shared = RollingLeafTurnStore()
-
-    private let turns = OSAllocatedUnfairLock<[RollingLeafTurn]>(initialState: [])
-
-    func turn(for sheet: RollingLeafSheet) -> RollingLeafTurn {
-        if let ready = ready(sheet) { return ready }
-        let made = Self.workOut(sheet) {}
-        turns.withLock { $0 = [made] }
-        return made
-    }
-
-    /// Puts the turns of all the sheets in place of the old ones at once; a cancelled task changes
-    /// nothing.
-    func makeReady(_ sheets: [RollingLeafSheet]) async {
-        guard let made = try? sheets.map({ sheet in
-            try ready(sheet) ?? Self.workOut(sheet, beforeEachPlace: Task.checkCancellation)
-        }) else { return }
-        // The task is cancelled on the main thread, so there an old one cannot overwrite a newer.
-        await MainActor.run {
-            if !Task.isCancelled { turns.withLock { $0 = made } }
-        }
-    }
-
-    private func ready(_ sheet: RollingLeafSheet) -> RollingLeafTurn? {
-        turns.withLock { $0.first { $0.sheet == sheet } }
-    }
-
-    private static func workOut(
+    /// Takes too long for a frame.
+    static func workOut(
         _ sheet: RollingLeafSheet, beforeEachPlace: () throws -> Void
     ) rethrows -> RollingLeafTurn {
         let startedAt = CACurrentMediaTime()
@@ -373,11 +367,38 @@ struct RollingLeafTrajectory: CurlLeaf {
     static func workAhead(for stages: [CurlStage], configuration: PageCurlConfiguration) -> LeafWork? {
         let style = style(of: configuration)
         let sheets = stages.map { RollingLeafSheet(stage: $0, style: style) }
-        return LeafWork(id: sheets) { await RollingLeafTurnStore.shared.makeReady(sheets) }
+        return LeafWork(id: sheets) {
+            try sheets.map { try RollingLeafTurn.workOut($0, beforeEachPlace: Task.checkCancellation) }
+        }
+    }
+
+    static func leaf(
+        stage: CurlStage, configuration: PageCurlConfiguration, ready: (any Sendable)?
+    ) -> RollingLeafTrajectory {
+        let style = style(of: configuration)
+        let sheet = RollingLeafSheet(stage: stage, style: style)
+        return RollingLeafTrajectory(
+            stage: stage, style: style, turn: turn(for: sheet, ready: ready as? [RollingLeafTurn] ?? []),
+            // The tone is deepest where the paper is turned as far from the lamp as a page lying face
+            // down.
+            tables: PageLight.shaderTable(configuration, darkestCosine: -stage.lamp.z)
+        )
+    }
+
+    /// The last turn worked out as its leaf was about to move. A curl view used without the
+    /// controller lives for one turn and never has anything ready.
+    private static let lastWorkedOutLate = OSAllocatedUnfairLock<RollingLeafTurn?>(initialState: nil)
+
+    private static func turn(for sheet: RollingLeafSheet, ready: [RollingLeafTurn]) -> RollingLeafTurn {
+        if let turn = ready.first(where: { $0.sheet == sheet }) { return turn }
+        if let last = lastWorkedOutLate.withLock({ $0 }), last.sheet == sheet { return last }
+        let made = RollingLeafTurn.workOut(sheet) {}
+        lastWorkedOutLate.withLock { $0 = made }
+        return made
     }
 
     private static func style(of configuration: PageCurlConfiguration) -> RollingLeafStyle {
-        guard case .rollingLeaf(let style) = configuration.motion else {
+        guard let style = configuration.rollingLeafStyle else {
             preconditionFailure("LeafChoice gives this leaf only to a configuration that asks for it")
         }
         return style
@@ -387,15 +408,6 @@ struct RollingLeafTrajectory: CurlLeaf {
     let style: RollingLeafStyle
     let turn: RollingLeafTurn
     let tables: [Float]
-
-    init(stage: CurlStage, configuration: PageCurlConfiguration) {
-        self.stage = stage
-        style = Self.style(of: configuration)
-        turn = RollingLeafTurnStore.shared.turn(for: RollingLeafSheet(stage: stage, style: style))
-        // The tone is deepest where the paper is turned as far from the lamp as a page lying face
-        // down.
-        tables = PageLight.shaderTable(configuration, darkestCosine: -stage.lamp.z)
-    }
 
     func surface(atProgress progress: Float) -> RollingLeafSurface {
         let sheet = turn.sheet

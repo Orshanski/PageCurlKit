@@ -7,7 +7,10 @@ protocol CurlLeaf {
     /// What turns of these stages need worked out; nil — nothing.
     static func workAhead(for stages: [CurlStage], configuration: PageCurlConfiguration) -> LeafWork?
 
-    init(stage: CurlStage, configuration: PageCurlConfiguration)
+    /// `ready` is what the last finished work gave, perhaps for other values; nil — nothing yet.
+    static func leaf(
+        stage: CurlStage, configuration: PageCurlConfiguration, ready: (any Sendable)?
+    ) -> Self
 
     var stage: CurlStage { get }
     /// Bound for the fragment functions for the whole turn.
@@ -31,8 +34,8 @@ extension CurlLeaf {
 struct LeafWork {
     /// The same for works that give the same result.
     let id: AnyHashable
-    /// Leaves no trace when its task is cancelled.
-    let run: @Sendable () async -> Void
+    /// Throws when its task is cancelled.
+    let run: @Sendable () throws -> any Sendable
 }
 
 struct LeafFrame {

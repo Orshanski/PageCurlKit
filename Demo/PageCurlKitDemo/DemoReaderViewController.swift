@@ -34,7 +34,7 @@ final class DemoReaderViewController: UIViewController {
 
     private var pagesPerSpread: Int { Self.pagesPerSpread(in: view.bounds.size) }
 
-    private static func pagesPerSpread(in size: CGSize) -> Int {
+    static func pagesPerSpread(in size: CGSize) -> Int {
         size.width > size.height ? 2 : 1
     }
 
@@ -65,7 +65,6 @@ final class DemoReaderViewController: UIViewController {
             // The spine band follows the lamp and the shadow's strength too.
             for spread in layouts.flatMap(\.spreads.values) { applySpineShadow(config, to: spread) }
         }
-        settingsPanel.deepestArc = { [weak self] in self?.deepestArc($0) }
         settingsPanel.isHidden = true
         view.addSubview(settingsPanel)
 
@@ -91,15 +90,6 @@ final class DemoReaderViewController: UIViewController {
             settingsPanel.reload()
         }
         settingsPanel.isHidden.toggle()
-    }
-
-    /// Of the whole screen held either way, so that turning the device or resizing the window does not
-    /// move the slider's end.
-    private func deepestArc(_ configuration: PageCurlConfiguration) -> CGFloat? {
-        guard let screen = view.window?.windowScene?.screen.bounds.size else { return nil }
-        return [screen, CGSize(width: screen.height, height: screen.width)].compactMap {
-            configuration.deepestArc(sizePoints: $0, isSpread: Self.pagesPerSpread(in: $0) == 2)
-        }.min()
     }
 
     override func viewDidLayoutSubviews() {
@@ -143,9 +133,8 @@ final class DemoReaderViewController: UIViewController {
         // After the first page is on screen, so that opening does not wait for it.
         DispatchQueue.main.async { [weak self] in
             guard let self, view.bounds.size == size, size.width != size.height else { return }
-            let turned = CGSize(width: size.height, height: size.width)
-            layouts.append(BookLayout(size: turned))
-            makeSpreads(size: turned)
+            layouts.append(BookLayout(size: size.turned))
+            makeSpreads(size: size.turned)
         }
     }
 
@@ -286,6 +275,11 @@ final class DemoReaderViewController: UIViewController {
     Под утро метель стихла. Небо очистилось, и над лесом поднялось холодное солнце. Лошадей \
     привели, ямщик, другой, помоложе, весело прикрикнул, и сани снова побежали вдоль реки.
     """
+}
+
+extension CGSize {
+    /// The same screen held the other way.
+    var turned: CGSize { CGSize(width: height, height: width) }
 }
 
 // MARK: - Taps on the panel and the gear must not turn pages

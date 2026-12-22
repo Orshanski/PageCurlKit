@@ -59,15 +59,19 @@ struct CurlStage {
         (isSpread && !forward) ? -1 : 1
     }
 
-    /// The spread and the single page of one screen, for what is made ahead of a turn: none of it
-    /// depends on the direction or the paper.
+    /// The spread and the single page of one screen.
     static func ahead(sizePoints: CGSize, configuration: PageCurlConfiguration) -> [CurlStage] {
-        [true, false].map { isSpread in
-            CurlStage(
-                sizePoints: sizePoints, isSpread: isSpread, forward: true,
-                paper: (1, 1, 1), configuration: configuration
-            )
-        }
+        [true, false].map { ahead(sizePoints: sizePoints, isSpread: $0, configuration: configuration) }
+    }
+
+    /// For what is worked out ahead of a turn: none of it depends on the direction or the paper.
+    static func ahead(
+        sizePoints: CGSize, isSpread: Bool, configuration: PageCurlConfiguration
+    ) -> CurlStage {
+        CurlStage(
+            sizePoints: sizePoints, isSpread: isSpread, forward: true,
+            paper: (1, 1, 1), configuration: configuration
+        )
     }
 
     init(

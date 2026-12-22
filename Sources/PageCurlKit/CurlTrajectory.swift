@@ -209,6 +209,12 @@ struct CurlTrajectory: CurlLeaf {
         ]
     )
 
+    static func leaf(
+        stage: CurlStage, configuration: PageCurlConfiguration, ready: (any Sendable)?
+    ) -> CurlTrajectory {
+        CurlTrajectory(stage: stage, configuration: configuration)
+    }
+
     let stage: CurlStage
     let track: CurlPoseTrack
     let cylinderRadiusScale: Float

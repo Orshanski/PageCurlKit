@@ -29,15 +29,18 @@ extension PageCurlConfiguration {
         return configuration
     }
 
+    /// Nil when the leaf does not roll.
+    var rollingLeafStyle: RollingLeafStyle? {
+        guard case .rollingLeaf(let style) = motion else { return nil }
+        return style
+    }
+
     /// The largest `RollingLeafStyle.arcDepth` the leaf can follow in a container of this size with
-    /// the configuration's bend radius; a deeper arc is played at this depth. Nil when the leaf does
-    /// not roll.
+    /// the configuration's bend radius and eye distance; a deeper arc is played at this depth. Nil
+    /// when the leaf does not roll or the size is empty.
     public func deepestArc(sizePoints: CGSize, isSpread: Bool) -> CGFloat? {
-        guard case .rollingLeaf(let style) = motion, sizePoints.width > 0, sizePoints.height > 0 else { return nil }
-        let stage = CurlStage(
-            sizePoints: sizePoints, isSpread: isSpread, forward: true,
-            paper: (1, 1, 1), configuration: self
-        )
+        guard let style = rollingLeafStyle, sizePoints.width > 0, sizePoints.height > 0 else { return nil }
+        let stage = CurlStage.ahead(sizePoints: sizePoints, isSpread: isSpread, configuration: self)
         let sheet = RollingLeafSheet(stage: stage, style: style)
         return CGFloat(sheet.deepestArc / sheet.height)
     }

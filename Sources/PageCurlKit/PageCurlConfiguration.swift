@@ -53,7 +53,7 @@ public struct PageCurlConfiguration {
 /// The leaf's shadow on the page and, for a rolling leaf, on the leaf itself: the leaf seen from a
 /// lamp, softer where the leaf is higher.
 public struct CurlShadowStyle: Equatable {
-    /// Turns off both shadows, on the page and on the leaf.
+    /// When false, the leaf casts no shadow, neither on the page nor on itself.
     public var isEnabled = true
     /// How much darker the page is under the edge of the shadow.
     public var strength: CGFloat = 0.18

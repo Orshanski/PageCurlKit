@@ -30,8 +30,8 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     private var meshes: [LeafMesh] = []
     private var targets: CurlRenderTargets?
     private var aheadKey: AheadKey?
-    /// The leaf's work being done ahead of a turn.
-    private var leafAhead: (id: AnyHashable, task: Task<Void, Never>)?
+    /// The leaf's work for the next turn; `ready` is nil until it is done.
+    private var leafAhead: (id: AnyHashable, task: Task<Void, Never>, ready: (any Sendable)?)?
 
     private var leaf: CurlLeaf?
     /// Nil — the turn has no shadow.
@@ -304,7 +304,7 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         targetTexture = target
         leafMesh = leafGrid
         outlineMesh = outline
-        leaf = kind.init(stage: stage, configuration: configuration)
+        leaf = kind.leaf(stage: stage, configuration: configuration, ready: leafAhead?.ready)
         shadowLevels = configuration.shadow.levels
         scene = CurlScene(isSpread: request.isSpread, forward: request.forward)
         duration = configuration.duration
@@ -367,7 +367,7 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         }
     }
 
-    /// One work at a time: other values cancel the work still running, the same ones let it finish.
+    /// One work at a time: other values drop the old work and what it gave, the same ones keep both.
     private func startLeafWork(_ work: LeafWork?) {
         guard work?.id != leafAhead?.id else { return }
         leafAhead?.task.cancel()
@@ -375,12 +375,12 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         guard let work else { return }
         let run = work.run
         let task = Task.detached(priority: .utility) { [weak self] in
-            await run()
+            guard let made = try? run() else { return }
             await MainActor.run {
-                if !Task.isCancelled { self?.leafAhead = nil }
+                if !Task.isCancelled { self?.leafAhead?.ready = made }
             }
         }
-        leafAhead = (work.id, task)
+        leafAhead = (work.id, task, nil)
     }
 
     /// The grid made ahead for this sheet, or one made now.

@@ -11,64 +11,54 @@ final class DemoSettingsPanel: UIView {
     var onChange: ((PageCurlConfiguration) -> Void)?
     /// The values are not being dragged any more.
     var onSettled: (() -> Void)?
-    /// The deepest arc this device has room for with these values; nil — they have no arc.
-    var deepestArc: ((PageCurlConfiguration) -> CGFloat?)?
 
-    private struct SliderRow {
+    struct SliderRow {
+        /// For these values on a screen of this size. A value left outside moves to the nearest end.
+        typealias Range = (PageCurlConfiguration, CGSize) -> ClosedRange<Float>
+
         let title: String
-        let range: ClosedRange<Float>
-        /// The slider stops at the deepest arc even if its range goes on.
-        var isArcDepth = false
+        let range: Range
         let read: (PageCurlConfiguration) -> Float
         let write: (inout PageCurlConfiguration, Float) -> Void
     }
 
-    private static let durationRow = SliderRow(
-        title: "Duration, s", range: 0.15...10,
+    static let durationRow = SliderRow(
+        title: "Duration, s", range: { _, _ in 0.15...10 },
         read: { Float($0.duration) },
         write: { $0.duration = CFTimeInterval($1) }
     )
 
-    private static let lampAngleRow = SliderRow(
-        title: "Lamp angle, ° (0 right, 90 top)", range: 0...360,
+    static let lampAngleRow = SliderRow(
+        title: "Lamp angle, ° (0 right, 90 top)", range: { _, _ in 0...360 },
         read: { Float($0.lampAngle) },
         write: { $0.lampAngle = CGFloat($1) }
     )
 
-    private static let rollingLeafRows: [SliderRow] = [
-        durationRow,
-        rollingLeafRow("Bend radius, sheet widths", 0.08...0.4, \.bendRadius),
-        rollingLeafRow("Arc depth, sheet heights", 0...0.3, \.arcDepth, isArcDepth: true),
-        lampAngleRow,
-        rollingLeafRow("Edge line width, pt", 0...4, \.edgeLineWidth),
-        rollingLeafRow("Edge line darkness", 0...1, \.edgeLineDarkness),
-    ]
-
     private static let coneRows: [SliderRow] = [
         durationRow,
         SliderRow(
-            title: "Cone (−1 bottom · 0 cylinder · +1 top)", range: -1...1,
+            title: "Cone (−1 bottom · 0 cylinder · +1 top)", range: { _, _ in -1...1 },
             read: { Float($0.coneShare) },
             write: { $0.coneShare = CGFloat($1) }
         ),
         SliderRow(
-            title: "Cylinder radius, × Microsoft", range: 0.3...2,
+            title: "Cylinder radius, × Microsoft", range: { _, _ in 0.3...2 },
             read: { Float($0.cylinderRadiusScale) },
             write: { $0.cylinderRadiusScale = CGFloat($1) }
         ),
         SliderRow(
-            title: "Eye distance, screen heights", range: 0.5...10,
+            title: "Eye distance, screen heights", range: { _, _ in 0.5...10 },
             read: { Float($0.eyeDistance) },
             write: { $0.eyeDistance = CGFloat($1) }
         ),
         lampAngleRow,
         SliderRow(
-            title: "Lamp elevation, ° (90 straight above)", range: 5...90,
+            title: "Lamp elevation, ° (90 straight above)", range: { _, _ in 5...90 },
             read: { Float($0.lampElevation) },
             write: { $0.lampElevation = CGFloat($1) }
         ),
         SliderRow(
-            title: "Leaf tone", range: 0...1,
+            title: "Leaf tone", range: { _, _ in 0...1 },
             read: { Float($0.leafTone) },
             write: { $0.leafTone = CGFloat($1) }
         ),
@@ -77,7 +67,7 @@ final class DemoSettingsPanel: UIView {
         DemoSettingsPanel.shadowRow("Shadow max width, pt", 0...250, \.maxWidth),
         DemoSettingsPanel.shadowRow("Shadow min width, pt", 0...40, \.minimumWidth),
         SliderRow(
-            title: "Back mirror opacity", range: 0...1,
+            title: "Back mirror opacity", range: { _, _ in 0...1 },
             read: { Float($0.backMirrorOpacity) },
             write: { $0.backMirrorOpacity = CGFloat($1) }
         ),
@@ -102,27 +92,9 @@ final class DemoSettingsPanel: UIView {
         _ title: String, _ range: ClosedRange<Float>, _ field: WritableKeyPath<CurlShadowStyle, CGFloat>
     ) -> SliderRow {
         SliderRow(
-            title: title, range: range,
+            title: title, range: { _, _ in range },
             read: { Float($0.shadow[keyPath: field]) },
             write: { config, value in config.shadow[keyPath: field] = CGFloat(value) }
-        )
-    }
-
-    private static func rollingLeafRow(
-        _ title: String, _ range: ClosedRange<Float>, _ field: WritableKeyPath<RollingLeafStyle, CGFloat>,
-        isArcDepth: Bool = false
-    ) -> SliderRow {
-        SliderRow(
-            title: title, range: range, isArcDepth: isArcDepth,
-            read: { config in
-                guard case .rollingLeaf(let style) = config.motion else { return range.lowerBound }
-                return Float(style[keyPath: field])
-            },
-            write: { config, value in
-                guard case .rollingLeaf(var style) = config.motion else { return }
-                style[keyPath: field] = CGFloat(value)
-                config.motion = .rollingLeaf(style)
-            }
         )
     }
 
@@ -209,8 +181,6 @@ final class DemoSettingsPanel: UIView {
             header.axis = .horizontal
 
             let slider = UISlider()
-            slider.minimumValue = row.range.lowerBound
-            slider.maximumValue = row.range.upperBound
             slider.tag = index
             slider.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
             slider.addTarget(
@@ -301,7 +271,7 @@ final class DemoSettingsPanel: UIView {
     }
 
     func reload() {
-        keepArcWithinReach()
+        keepWithinRanges()
         let config = settings.configuration
         tabControl.selectedSegmentIndex = settings.tab.rawValue
         for (tab, content) in tabs { content.stack.isHidden = tab != settings.tab }
@@ -334,26 +304,32 @@ final class DemoSettingsPanel: UIView {
         }
     }
 
-    private func keepArcWithinReach() {
-        guard let open = tabs[settings.tab], let index = open.rows.firstIndex(where: \.isArcDepth),
-              let deepest = deepestArc?(settings.configuration)
-        else { return }
-        let row = open.rows[index]
-        let most = min(Float(deepest), row.range.upperBound)
-        open.sliders[index].maximumValue = most
-        if row.read(settings.configuration) > most { row.write(&settings.configuration, most) }
+    private func keepWithinRanges() {
+        guard let open = tabs[settings.tab], let screen = window?.windowScene?.screen.bounds.size else { return }
+        for (row, slider) in zip(open.rows, open.sliders) {
+            let range = row.range(settings.configuration, screen)
+            slider.minimumValue = range.lowerBound
+            slider.maximumValue = range.upperBound
+            let value = row.read(settings.configuration)
+            if !range.contains(value) {
+                row.write(&settings.configuration, min(max(value, range.lowerBound), range.upperBound))
+            }
+        }
+    }
+
+    private func apply() {
+        keepWithinRanges()
+        onChange?(settings.configuration)
     }
 
     private func change(_ edit: (inout PageCurlConfiguration) -> Void) {
         edit(&settings.configuration)
-        keepArcWithinReach()
-        onChange?(settings.configuration)
+        apply()
     }
 
     private func settle(_ edit: (inout DemoCurlSettings) -> Void) {
         edit(&settings)
-        keepArcWithinReach()
-        onChange?(settings.configuration)
+        apply()
         onSettled?()
         reload()
     }
