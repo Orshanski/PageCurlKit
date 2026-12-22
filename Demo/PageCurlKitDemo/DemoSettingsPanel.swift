@@ -7,6 +7,7 @@ import PageCurlKit
 final class DemoSettingsPanel: UIView {
 
     private var settings = DemoCurlSettings()
+    var configuration: PageCurlConfiguration { settings.configuration }
     var onChange: ((PageCurlConfiguration) -> Void)?
     /// The values are not being dragged any more.
     var onSettled: (() -> Void)?
@@ -162,8 +163,7 @@ final class DemoSettingsPanel: UIView {
             widthAnchor.constraint(equalToConstant: 340),
         ])
 
-        tabControl.selectedSegmentTintColor = .systemBlue
-        tabControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
+        Self.paint(tabControl)
         tabControl.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
         column.addArrangedSubview(tabControl)
         for tab in DemoCurlSettings.Tab.allCases {
@@ -177,6 +177,11 @@ final class DemoSettingsPanel: UIView {
         reset.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
         reset.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
         column.addArrangedSubview(reset)
+    }
+
+    private static func paint(_ control: UISegmentedControl) {
+        control.selectedSegmentTintColor = .systemBlue
+        control.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
     }
 
     private func addSliders(to tab: DemoCurlSettings.Tab) {
@@ -250,8 +255,7 @@ final class DemoSettingsPanel: UIView {
         framesTitle.font = .systemFont(ofSize: 13, weight: .medium)
         framesTitle.textColor = .white
         stack.addArrangedSubview(framesTitle)
-        framesControl.selectedSegmentTintColor = .systemBlue
-        framesControl.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
+        Self.paint(framesControl)
         framesControl.addTarget(self, action: #selector(framesChanged), for: .valueChanged)
         stack.addArrangedSubview(framesControl)
 
@@ -325,12 +329,16 @@ final class DemoSettingsPanel: UIView {
         onChange?(settings.configuration)
     }
 
-    @objc private func tabChanged() {
-        guard let tab = DemoCurlSettings.Tab(rawValue: tabControl.selectedSegmentIndex) else { return }
-        settings.tab = tab
+    private func settle(_ edit: (inout DemoCurlSettings) -> Void) {
+        edit(&settings)
         onChange?(settings.configuration)
         onSettled?()
         reload()
+    }
+
+    @objc private func tabChanged() {
+        guard let tab = DemoCurlSettings.Tab(rawValue: tabControl.selectedSegmentIndex) else { return }
+        settle { $0.tab = tab }
     }
 
     @objc private func sliderReleased() {
@@ -359,8 +367,7 @@ final class DemoSettingsPanel: UIView {
     }
 
     @objc private func shadowChanged() {
-        change { $0.shadow.isEnabled = shadowSwitch.isOn }
-        reload()
+        settle { $0.configuration.shadow.isEnabled = shadowSwitch.isOn }
     }
 
     @objc private func toneChanged() {
@@ -377,10 +384,7 @@ final class DemoSettingsPanel: UIView {
     }
 
     @objc private func resetTapped() {
-        settings.resetTab()
-        onChange?(settings.configuration)
-        onSettled?()
-        reload()
+        settle { $0.resetTab() }
     }
 }
 
