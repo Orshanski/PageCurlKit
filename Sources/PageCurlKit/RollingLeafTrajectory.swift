@@ -1,0 +1,383 @@
+import Foundation
+import QuartzCore
+import os
+import simd
+
+/// The cross-section of a sheet of paper folded over: the curvature follows √sin of the slope, so
+/// the bend starts and ends softly. Lengths are in bend radii.
+enum PaperFold {
+    private static let samples = 4096
+    /// Slope of the paper, from 0 to π, evenly along its length.
+    private static let slopes: [Double] = made.slopes
+    private static let curvatureScale: Double = made.curvatureScale
+    /// Length of the paper from lying flat to lying face down.
+    static let length: Double = made.length
+
+    private static let made: (slopes: [Double], curvatureScale: Double, length: Double) = {
+        let count = 4000
+        let step = Double.pi / Double(count)
+        func slope(_ u: Double) -> Double { .pi * (1 - cos(u)) / 2 }
+        var scale = 0.0
+        for i in 0..<count {
+            let u = (Double(i) + 0.5) * step
+            scale += sin(slope(u)).squareRoot() * (slope(Double(i + 1) * step) - slope(Double(i) * step)) / 2
+        }
+        var lengths = [0.0]
+        for i in 0..<count {
+            let u = (Double(i) + 0.5) * step
+            lengths.append(lengths[i] + .pi * sin(u) / 2 * step / (scale * sin(slope(u)).squareRoot()))
+        }
+        let total = lengths[count]
+        var even: [Double] = []
+        var i = 0
+        for sample in 0...samples {
+            let t = total * Double(sample) / Double(samples)
+            while i < count - 1, lengths[i + 1] < t { i += 1 }
+            let share = min((t - lengths[i]) / (lengths[i + 1] - lengths[i]), 1)
+            let from = slope(Double(i) * step)
+            even.append(from + (slope(Double(i + 1) * step) - from) * share)
+        }
+        return (even, scale, total)
+    }()
+
+    static func slope(at t: Double) -> Double {
+        let place = min(max(t / length, 0), 1) * Double(samples)
+        let i = min(Int(place), samples - 1)
+        return slopes[i] + (slopes[i + 1] - slopes[i]) * (place - Double(i))
+    }
+
+    static func curvature(at t: Double) -> Double {
+        curvatureScale * max(sin(slope(at: t)), 0).squareRoot()
+    }
+}
+
+/// One position of the rolling leaf.
+struct RollingLeafPose {
+    /// The fold's distance from the spine at the top edge, points.
+    var fold: Double
+    /// How much of the bend is already used up at the spine, in bend radii.
+    var used: Double
+    /// Tilt of the fold line, radians.
+    var tilt: Double
+    /// Half-opening of the cone the leaf rolls on, radians.
+    var opening: Double
+}
+
+/// The sheet and the way it rolls: all that the corner's path depends on.
+struct RollingLeafSheet: Equatable, Sendable {
+    let width: Double
+    let height: Double
+    let eyeDistance: Double
+    /// The eye's x in the leaf's own axis, from the spine.
+    let eyeX: Double
+    /// Points.
+    let bendRadius: Double
+    let arcDepth: Double
+
+    init(stage: CurlStage, style: RollingLeafStyle) {
+        width = Double(stage.sheetWidth)
+        height = Double(stage.sheetHeight)
+        eyeDistance = Double(stage.eyeDistance)
+        eyeX = Double(stage.screenHalfWidth - stage.originX)
+        bendRadius = Double(style.bendRadius) * width
+        arcDepth = Double(style.arcDepth) * height
+    }
+
+    /// How far the leaf rolls from lying on one side to lying on the other.
+    var path: Double {
+        width + PaperFold.length * bendRadius
+    }
+
+    /// The pose after rolling `rolled` points with the leaf turned by `turn`. At first the tilt of
+    /// the fold gives the whole turn; near the spine the tilt is gone and the cone gives it.
+    func pose(rolled: Double, turn: Double) -> RollingLeafPose {
+        let used = min(max((rolled - width) / bendRadius, 0), PaperFold.length)
+        let left = PaperFold.length - used
+        let start = width * Self.tiltFadeStart
+        let u = min(max((rolled - start) / (width - start), 0), 1)
+        let tilt = turn / 2 * (1 - u * u * u * (u * (6 * u - 15) + 10))
+        let opening = left > 1e-3 ? atan(min(max((turn - 2 * tilt) / left, -0.2), 0.2)) : 0
+        return RollingLeafPose(
+            fold: max(width - rolled, 0), used: used, tilt: tilt,
+            // An opening of zero would put the apex at infinity.
+            opening: max(opening, 1e-3)
+        )
+    }
+
+    private static let tiltFadeStart = 100.0 / 688
+
+    func screen(_ p: SIMD3<Double>) -> SIMD2<Double> {
+        let centre = SIMD2(eyeX, height / 2)
+        return centre + (SIMD2(p.x, p.y) - centre) * (eyeDistance / (eyeDistance - p.z))
+    }
+}
+
+/// The leaf in space at one pose: a cone whose cross-section is `PaperFold`. The apex may be
+/// hundreds of thousands of points away, so every point is counted from the fold line and the
+/// distance to the apex never enters a difference.
+struct RollingLeafSurface {
+    static let steps = 256
+
+    private let foldX: Double
+    private let height: Double
+    /// Along the fold line, away from the apex.
+    private let along: SIMD3<Double>
+    /// Across the fold line, away from the spine.
+    private let across: SIMD3<Double>
+    private let apexDistance: Double
+    private let tangent: Double
+    /// Length of the bend still ahead, in bend radii.
+    private let span: Double
+    /// Across the bend: the way travelled from the fold line and the direction there.
+    private var travelled: [SIMD3<Double>]
+    private var directions: [SIMD3<Double>]
+
+    init(_ pose: RollingLeafPose, sheet: RollingLeafSheet) {
+        height = sheet.height
+        foldX = pose.fold + height * tan(pose.tilt)
+        along = SIMD3(sin(pose.tilt), cos(pose.tilt), 0)
+        across = SIMD3(cos(pose.tilt), -sin(pose.tilt), 0)
+        tangent = tan(pose.opening)
+        // The radius half way down the sheet is the same whatever the opening.
+        let radius = sheet.bendRadius + height / cos(pose.tilt) * tangent / 2
+        apexDistance = radius / tangent
+        span = PaperFold.length - pose.used
+
+        let slope = PaperFold.slope(at: pose.used)
+        let up = SIMD3<Double>(0, 0, 1)
+        var direction = cos(slope) * across + sin(slope) * up
+        var normal = cos(slope) * up - sin(slope) * across
+        var way = SIMD3<Double>.zero
+        travelled = [way]
+        directions = [direction]
+        travelled.reserveCapacity(Self.steps + 1)
+        directions.reserveCapacity(Self.steps + 1)
+        let step = span / Double(Self.steps)
+        for i in 0..<Self.steps {
+            // The exact turn of the frame over a step of even curvature.
+            let curvature = PaperFold.curvature(at: pose.used + (Double(i) + 0.5) * step)
+            let rate = (tangent * tangent + curvature * curvature).squareRoot()
+            let s = sin(rate * step) / rate
+            let half = sin(rate * step / 2) / rate
+            let c = 2 * half * half
+            let ruling = along + tangent * way
+            let change = curvature * normal - tangent * ruling
+            way += s * direction + c * change
+            normal -= curvature * (s * direction + c * change)
+            direction += s * change - c * rate * rate * direction
+            travelled.append(way)
+            directions.append(direction)
+        }
+    }
+
+    /// The sheet point (x from the spine, y from the top edge) in space.
+    func point(_ x: Double, _ y: Double) -> SIMD3<Double> {
+        let dx = x - foldX
+        let dy = y - height
+        let a = dx * along.x + dy * along.y
+        let b = dx * across.x + dy * across.y
+        guard b > 0 else { return SIMD3(x, y, 0) }
+        let distance = ((apexDistance + a) * (apexDistance + a) + b * b).squareRoot()
+        let beyond = (2 * apexDistance * a + a * a + b * b) / (distance + apexDistance)
+        let angle = atan2(b, apexDistance + a)
+        let place = span > 1e-9 ? min(angle / tangent / span, 1) * Double(Self.steps) : 0
+        let i = min(Int(place), Self.steps - 1)
+        let f = place - Double(i)
+        let way = travelled[i] + (travelled[i + 1] - travelled[i]) * f
+        let direction = directions[i] + (directions[i + 1] - directions[i]) * f
+        let past = max(angle - span * tangent, 0)
+        let half = sin(past / 2)
+        let ruling = along + tangent * way
+        return SIMD3(foldX, height, 0) + beyond * along + distance * tangent * way
+            + distance * (sin(past) * direction - 2 * half * half * ruling)
+    }
+
+    /// `RollingLeaf` in the shader from `foldX` on.
+    var shaderConstants: [Float] {
+        let numbers = [foldX, apexDistance, tangent, span, along.x, along.y, across.x, across.y]
+        return (numbers + (travelled + directions).flatMap { [$0.x, $0.y, $0.z] }).map { Float($0) }
+    }
+}
+
+/// How far the leaf is turned at each point of its roll, so that its top corner follows an arc.
+struct RollingLeafTurn: Sendable {
+    let sheet: RollingLeafSheet
+    private let turns: [Double]
+
+    private static let samples = 1500
+
+    init(sheet: RollingLeafSheet) {
+        self.sheet = sheet
+        // How far below the arc the top corner is.
+        func miss(rolled: Double, turn: Double) -> Double {
+            let surface = RollingLeafSurface(sheet.pose(rolled: rolled, turn: turn), sheet: sheet)
+            let corner = sheet.screen(surface.point(sheet.width, 0))
+            let share = min(max((sheet.width - corner.x) / (2 * sheet.width), 0), 1)
+            return corner.y - sheet.arcDepth * sin(.pi * share)
+        }
+
+        let from = 170.0 / 688 * sheet.width
+        let to = sheet.path * 0.93
+        var found: [(rolled: Double, turn: Double)] = []
+        for i in 0..<70 {
+            let rolled = from + (to - from) * Double(i) / 69
+            var low = 0.0
+            var high = Double.pi / 4
+            // Near the ends no turn brings the corner to the arc; those places follow their
+            // neighbours.
+            guard miss(rolled: rolled, turn: high) >= 0 else { continue }
+            for _ in 0..<20 {
+                let middle = (low + high) / 2
+                if miss(rolled: rolled, turn: middle) > 0 { high = middle } else { low = middle }
+            }
+            found.append((rolled, (low + high) / 2))
+        }
+        turns = Self.smoothed(found, path: sheet.path)
+    }
+
+    /// The found turns spread evenly over the roll, going to zero at its end, with the corners
+    /// smoothed out.
+    private static func smoothed(_ found: [(rolled: Double, turn: Double)], path: Double) -> [Double] {
+        guard let first = found.first, let last = found.last else {
+            return [Double](repeating: 0, count: samples)
+        }
+        var next = 0
+        let even = (0..<samples).map { index -> Double in
+            let rolled = path * Double(index) / Double(samples - 1)
+            if rolled <= first.rolled { return first.turn }
+            if rolled > last.rolled { return last.turn * (path - rolled) / (path - last.rolled) }
+            while found[next + 1].rolled < rolled { next += 1 }
+            let a = found[next]
+            let b = found[next + 1]
+            return a.turn + (b.turn - a.turn) * (rolled - a.rolled) / (b.rolled - a.rolled)
+        }
+        let reach = 90
+        let weights = (-reach...reach).map { exp(-0.5 * pow(Double($0) / 30, 2)) }
+        let total = weights.reduce(0, +)
+        // Past the end the turn goes on with the opposite sign, so the smoothing keeps its zero.
+        let padded = [Double](repeating: even[0], count: reach) + even
+            + even.dropLast().suffix(reach).reversed().map { -$0 }
+        return (0..<samples).map { index in
+            var sum = 0.0
+            for (offset, weight) in weights.enumerated() { sum += weight * padded[index + offset] }
+            return sum / total
+        }
+    }
+
+    func turn(rolled: Double) -> Double {
+        let place = min(max(rolled / sheet.path, 0), 1) * Double(Self.samples - 1)
+        let i = min(Int(place), Self.samples - 2)
+        return turns[i] + (turns[i + 1] - turns[i]) * (place - Double(i))
+    }
+}
+
+/// The turns worked out for the last sheets: finding one takes too long for a frame.
+final class RollingLeafTurnStore: Sendable {
+    static let shared = RollingLeafTurnStore()
+
+    /// The spread and the single page of one size.
+    private static let capacity = 2
+    private let turns = OSAllocatedUnfairLock<[RollingLeafTurn]>(initialState: [])
+
+    func turn(for sheet: RollingLeafSheet) -> RollingLeafTurn {
+        if let ready = turns.withLock({ $0.first { $0.sheet == sheet } }) { return ready }
+        let startedAt = CACurrentMediaTime()
+        let made = RollingLeafTurn(sheet: sheet)
+        let milliseconds = (CACurrentMediaTime() - startedAt) * 1000
+        let onMain = Thread.isMainThread
+        curlLog.notice("leaf turn worked out in \(milliseconds, format: .fixed(precision: 1)) ms, main thread: \(onMain)")
+        turns.withLock { $0 = [made] + $0.prefix(Self.capacity - 1) }
+        return made
+    }
+}
+
+/// One turn of the leaf that rolls over the page.
+struct RollingLeafTrajectory: CurlLeaf {
+    static let look = LeafLook(
+        name: "rolling leaf",
+        source: rollingLeafShaders,
+        silhouetteVertex: "roll_shadow_vertex",
+        silhouetteFragment: "roll_shadow_fragment",
+        silhouetteChannels: 4,
+        steps: [
+            LeafLook.Step(content: .pages, vertex: "background_vertex", fragment: "roll_page_fragment"),
+            LeafLook.Step(content: .leaf, vertex: "roll_leaf_vertex", fragment: "roll_leaf_fragment"),
+            LeafLook.Step(
+                content: .strips(count: LeafEdgeStrips.count, vertexCount: LeafEdgeStrips.vertexCount),
+                vertex: "roll_edge_vertex", fragment: "roll_edge_fragment", isOverlay: true
+            ),
+        ]
+    )
+
+    static func workAhead(
+        sizePoints: CGSize, configuration: PageCurlConfiguration
+    ) -> (@Sendable () -> Void)? {
+        let style = style(of: configuration)
+        let sheets = [true, false].map { isSpread in
+            RollingLeafSheet(
+                stage: CurlStage(
+                    sizePoints: sizePoints, isSpread: isSpread, forward: true,
+                    paper: (1, 1, 1), configuration: configuration
+                ),
+                style: style
+            )
+        }
+        return { sheets.forEach { _ = RollingLeafTurnStore.shared.turn(for: $0) } }
+    }
+
+    private static func style(of configuration: PageCurlConfiguration) -> RollingLeafStyle {
+        guard case .rollingLeaf(let style) = configuration.motion else {
+            preconditionFailure("LeafChoice gives this leaf only to a configuration that asks for it")
+        }
+        return style
+    }
+
+    let stage: CurlStage
+    let style: RollingLeafStyle
+    let turn: RollingLeafTurn
+    let tables: [Float]
+
+    init(stage: CurlStage, configuration: PageCurlConfiguration) {
+        self.stage = stage
+        style = Self.style(of: configuration)
+        turn = RollingLeafTurnStore.shared.turn(for: RollingLeafSheet(stage: stage, style: style))
+        // The tone is deepest where the paper is turned as far from the lamp as a page lying face
+        // down.
+        tables = PageLight.shaderTable(configuration, darkestCosine: -stage.lamp.z)
+    }
+
+    func surface(atProgress progress: Float) -> RollingLeafSurface {
+        let sheet = turn.sheet
+        let rolled = sheet.path * Double(CurlPace.distanceShare(atProgress: progress))
+        return RollingLeafSurface(sheet.pose(rolled: rolled, turn: turn.turn(rolled: rolled)), sheet: sheet)
+    }
+
+    func frame(atProgress progress: Float, hasSilhouette: Bool) -> LeafFrame {
+        let surface = surface(atProgress: progress)
+        var uniforms = stage.uniforms(rise: Float(rise(of: surface)))
+        if !hasSilhouette { uniforms.shadowStrength = 0 }
+        return LeafFrame(
+            constants: LeafFrame.floats(of: uniforms)
+                + [Float(style.edgeLineWidth), Float(style.edgeLineDarkness)]
+                + surface.shaderConstants,
+            drawsSilhouette: uniforms.shadowStrength > 0
+        )
+    }
+
+    /// The leaf is made of straight lines that end at its borders, so its highest point is there.
+    private func rise(of surface: RollingLeafSurface) -> Double {
+        let sheet = turn.sheet
+        let count = 40
+        var highest = 0.0
+        for i in 0...count {
+            let share = Double(i) / Double(count)
+            highest = max(
+                highest,
+                surface.point(share * sheet.width, 0).z,
+                surface.point(share * sheet.width, sheet.height).z,
+                surface.point(sheet.width, share * sheet.height).z
+            )
+        }
+        return highest
+    }
+}

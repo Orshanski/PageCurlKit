@@ -152,22 +152,10 @@ struct CurlPoseTrack {
         self.travelled = travelled
     }
 
-    /// Share of the run spent speeding up, and as much slowing down at the end.
-    private static let easing: Float = 0.2
-
-    /// How far along the track the leaf is at `progress` of the turn: it speeds up evenly, goes at
-    /// one speed, then slows down evenly, rather than at the pace of Austin's finger.
-    private static func distanceShare(atProgress p: Float) -> Float {
-        let a = easing
-        let top = 1 / (1 - a)
-        if p < a { return top * p * p / (2 * a) }
-        if p > 1 - a { return 1 - top * (1 - p) * (1 - p) / (2 * a) }
-        return top * (a / 2 + p - a)
-    }
-
-    /// The pose at a share of the turn, between Austin's frames by straight lines.
+    /// The pose at a share of the turn, between Austin's frames by straight lines and at an even
+    /// pace rather than that of Austin's finger.
     func pose(atProgress progress: Float) -> CurlPose {
-        let target = Self.distanceShare(atProgress: progress) * travelled[travelled.count - 1]
+        let target = CurlPace.distanceShare(atProgress: progress) * travelled[travelled.count - 1]
         var low = 0
         var high = travelled.count - 1
         while high - low > 1 {
@@ -236,29 +224,41 @@ struct MonotoneCurve {
 }
 
 /// One turn: the poses of `CurlPoseTrack` laid onto a sheet of a given size.
-struct CurlTrajectory {
-    /// Half the screen for a spread, the whole screen for a single page.
-    let sheetWidth: Float
-    let sheetHeight: Float
-    let screenHalfWidth: Float
-    let isSpread: Bool
-    /// +1: the leaf moves left of its edge; −1: mirrored.
-    let direction: Float
-    let paper: (r: Float, g: Float, b: Float)
-    let backMirrorOpacity: Float
+struct CurlTrajectory: CurlLeaf {
+    static let look = LeafLook(
+        name: "cone",
+        source: pageCurlShaderSource,
+        silhouetteVertex: "shadow_vertex",
+        silhouetteFragment: "shadow_fragment",
+        silhouetteChannels: 2,
+        steps: [
+            LeafLook.Step(content: .pages, vertex: "background_vertex", fragment: "background_fragment"),
+            LeafLook.Step(content: .leaf, vertex: "leaf_vertex", fragment: "leaf_fragment"),
+        ]
+    )
+
+    let stage: CurlStage
     let track: CurlPoseTrack
     let cylinderRadiusScale: Float
-    /// The eye looks at the screen centre from this far, in screen heights.
-    let eyeDistanceToHeight: Float
-    let shadow: CurlShadowStyle
-    let lamp: SIMD3<Float>
-    let leafTone: Float
-    let spineShadow: SpineShadowStyle?
-    let lightTable: [Float]
+    let tables: [Float]
 
-    /// A lifted leaf is never farther from the screen than its width, so the eye stays beyond that.
-    var eyeDistance: Float {
-        max(sheetHeight * eyeDistanceToHeight, sheetWidth * 1.5)
+    init(stage: CurlStage, configuration: PageCurlConfiguration) {
+        self.stage = stage
+        track = CurlPoseTrack(
+            fingerHeight: Float(configuration.coneShare),
+            conicReturns: configuration.coneReturnsAfterRelease
+        )
+        cylinderRadiusScale = Float(configuration.cylinderRadiusScale)
+        // The tone is deepest where the paper stands edge-on to the lamp.
+        tables = PageLight.shaderTable(configuration, darkestCosine: 0)
+    }
+
+    func frame(atProgress progress: Float, hasSilhouette: Bool) -> LeafFrame {
+        var uniforms = uniforms(atProgress: progress)
+        if !hasSilhouette { uniforms.shadowStrength = 0 }
+        return LeafFrame(
+            constants: LeafFrame.floats(of: uniforms), drawsSilhouette: uniforms.shadowStrength > 0
+        )
     }
 
     func uniforms(atProgress t: Float) -> CurlUniforms {
@@ -268,44 +268,14 @@ struct CurlTrajectory {
     func uniforms(for pose: CurlPose) -> CurlUniforms {
         let gridStep = sheetHeight / CurlPose.gridHeight
         let theta = pose.theta * .pi / 180
-        var u = CurlUniforms()
+        let rotation = pose.rotation * .pi / 180
+        var u = CurlUniforms(stage.uniforms(rise: sheetWidth * max(sin(rotation), cos(theta))))
         u.theta = theta
         u.apexY = pose.apexY * gridStep
-        u.rotation = pose.rotation * .pi / 180
+        u.rotation = rotation
         u.conic = pose.conic
         u.cylinderRadius = cylinderRadius(theta: theta, apexY: pose.apexY) * gridStep
             * cylinderRadiusScale
-        u.width = sheetWidth
-        u.height = sheetHeight
-        u.eyeDistance = eyeDistance
-        u.direction = direction
-        u.originX = isSpread ? screenHalfWidth : 0
-        u.halfWidth = screenHalfWidth
-        u.isSingle = isSpread ? 0 : 1
-        u.backMix = backMirrorOpacity
-        u.paperR = paper.r
-        u.paperG = paper.g
-        u.paperB = paper.b
-        u.lampX = lamp.x
-        u.lampY = lamp.y
-        u.lampZ = lamp.z
-        u.leafTone = leafTone
-        if isSpread, let spineShadow {
-            u.gutterHalfWidth = Float(spineShadow.width) / 2
-        }
-        if shadow.isEnabled {
-            // The whole shadow fades as the leaf comes down flat at either end of the turn, so no
-            // line is left along its edge; while the leaf is up, it is full even at the spine.
-            let rise = sheetWidth * max(sin(u.rotation), cos(theta))
-            let t = min(max(rise / 60, 0), 1)
-            u.shadowStrength = Float(shadow.strength) * t * t * (3 - 2 * t)
-            // The shadow falls away from the lamp, farther the lower the lamp stands.
-            u.shadowShiftX = -lamp.x / lamp.z
-            u.shadowShiftY = -lamp.y / lamp.z
-            u.shadowSoftening = Float(shadow.softening)
-            u.shadowMaxWidth = Float(shadow.maxWidth)
-            u.shadowMinimumWidth = Float(shadow.minimumWidth)
-        }
         return u
     }
 
@@ -324,35 +294,46 @@ struct CurlTrajectory {
 }
 
 extension CurlTrajectory {
-    /// Only a spread turned backward curls mirrored: its leaf moves right, away from the spine.
-    static func direction(isSpread: Bool, forward: Bool) -> Float {
-        (isSpread && !forward) ? -1 : 1
-    }
-
     /// The trajectory of one turn on a container of `sizePoints`.
     init(
         sizePoints: CGSize, isSpread: Bool, forward: Bool,
         paper: (r: Float, g: Float, b: Float), configuration: PageCurlConfiguration
     ) {
         self.init(
-            sheetWidth: isSpread ? Float(sizePoints.width / 2) : Float(sizePoints.width),
-            sheetHeight: Float(sizePoints.height),
-            screenHalfWidth: Float(sizePoints.width / 2),
-            isSpread: isSpread,
-            direction: Self.direction(isSpread: isSpread, forward: forward),
-            paper: paper,
-            backMirrorOpacity: Float(configuration.backMirrorOpacity),
-            track: CurlPoseTrack(
-                fingerHeight: Float(configuration.coneShare),
-                conicReturns: configuration.coneReturnsAfterRelease
+            stage: CurlStage(
+                sizePoints: sizePoints, isSpread: isSpread, forward: forward,
+                paper: paper, configuration: configuration
             ),
-            cylinderRadiusScale: Float(configuration.cylinderRadiusScale),
-            eyeDistanceToHeight: Float(configuration.eyeDistance),
-            shadow: configuration.shadow,
-            lamp: PageLight.lamp(configuration),
-            leafTone: Float(configuration.leafTone),
-            spineShadow: configuration.spineShadow,
-            lightTable: PageLight.shaderTable(configuration)
+            configuration: configuration
         )
+    }
+}
+
+extension CurlUniforms {
+    init(_ stage: StageUniforms) {
+        self.init()
+        width = stage.width
+        height = stage.height
+        eyeDistance = stage.eyeDistance
+        direction = stage.direction
+        originX = stage.originX
+        halfWidth = stage.halfWidth
+        isSingle = stage.isSingle
+        backMix = stage.backMix
+        paperR = stage.paperR
+        paperG = stage.paperG
+        paperB = stage.paperB
+        shadowStrength = stage.shadowStrength
+        shadowShiftX = stage.shadowShiftX
+        shadowShiftY = stage.shadowShiftY
+        shadowSoftening = stage.shadowSoftening
+        shadowMaxWidth = stage.shadowMaxWidth
+        shadowMinimumWidth = stage.shadowMinimumWidth
+        shadowTopLevel = stage.shadowTopLevel
+        lampX = stage.lampX
+        lampY = stage.lampY
+        lampZ = stage.lampZ
+        leafTone = stage.leafTone
+        gutterHalfWidth = stage.gutterHalfWidth
     }
 }

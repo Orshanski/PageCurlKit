@@ -44,6 +44,9 @@ public struct PageCurlConfiguration {
     /// view has one. Turning it on or off drops the controller's snapshots and takes them again.
     public var spineShadow: SpineShadowStyle? = SpineShadowStyle()
 
+    /// How the leaf moves. The cone and cylinder parameters above belong to `.cone`.
+    public var motion = PageCurlMotion.cone
+
     public init() {}
 }
 

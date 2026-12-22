@@ -43,19 +43,21 @@ enum CurlShadowLevels {
     }
 }
 
-/// The leaf's shadow on the page, drawn before each frame: the leaf moved along the lamp's ray onto
-/// the page, then blurred into levels of growing softness. The background picks its level by the
-/// leaf's height (`shadowAt` in the shader).
+/// The leaf's silhouette, drawn before each frame and blurred into levels of growing softness. What
+/// the silhouette is and what it is for, the leaf's shaders decide.
 @MainActor
 final class CurlShadowPasses {
     struct Pipelines {
         let outline: MTLRenderPipelineState
         let blur: MTLRenderPipelineState
+        let format: MTLPixelFormat
     }
 
     static func makePipelines(
-        device: MTLDevice, function: (String) throws(PageCurlOverlayView.SetupFailure) -> MTLFunction
+        for look: LeafLook, device: MTLDevice,
+        function: (String) throws(PageCurlOverlayView.SetupFailure) -> MTLFunction
     ) throws(PageCurlOverlayView.SetupFailure) -> Pipelines {
+        let format = CurlShadowTextures.format(channels: look.silhouetteChannels)
         func pipeline(
             _ vertex: String, _ fragment: String, blendsByMaximum: Bool
         ) throws(PageCurlOverlayView.SetupFailure) -> MTLRenderPipelineState {
@@ -63,13 +65,16 @@ final class CurlShadowPasses {
             descriptor.vertexFunction = try function(vertex)
             descriptor.fragmentFunction = try function(fragment)
             let color = descriptor.colorAttachments[0]!
-            color.pixelFormat = CurlShadowTextures.format
+            color.pixelFormat = format
             if blendsByMaximum {
                 // Where the leaf overlaps itself, the outline keeps the highest layer.
                 color.isBlendingEnabled = true
                 color.rgbBlendOperation = .max
                 color.sourceRGBBlendFactor = .one
                 color.destinationRGBBlendFactor = .one
+                color.alphaBlendOperation = .max
+                color.sourceAlphaBlendFactor = .one
+                color.destinationAlphaBlendFactor = .one
             }
             do {
                 return try device.makeRenderPipelineState(descriptor: descriptor)
@@ -78,22 +83,20 @@ final class CurlShadowPasses {
             }
         }
         return Pipelines(
-            outline: try pipeline("shadow_vertex", "shadow_fragment", blendsByMaximum: true),
-            blur: try pipeline("fullscreen_vertex", "blur_fragment", blendsByMaximum: false)
+            outline: try pipeline(
+                look.silhouetteVertex, look.silhouetteFragment, blendsByMaximum: true
+            ),
+            blur: try pipeline("fullscreen_vertex", "blur_fragment", blendsByMaximum: false),
+            format: format
         )
     }
 
-    private let pipelines: Pipelines
     private var textures: CurlShadowTextures?
 
-    /// What the background reads, one texture per level of the shader, unused ones repeated.
+    /// What the shaders read, one texture per level of the shader, unused ones repeated.
     var levels: [MTLTexture] {
         guard let textures else { return [] }
         return (0..<CurlShadowLevels.count).map { textures.levels[min($0, textures.levels.count - 1)] }
-    }
-
-    init(pipelines: Pipelines) {
-        self.pipelines = pipelines
     }
 
     /// Textures made ahead of the turn, off the main thread.
@@ -105,20 +108,28 @@ final class CurlShadowPasses {
         textures = nil
     }
 
-    /// Encodes the outline and the blur; false — there is nothing to bind and the frame goes
-    /// without a shadow.
-    func encode(
-        into commandBuffer: MTLCommandBuffer, uniforms: inout CurlUniforms, outlineMesh: LeafMesh
+    /// False — the textures could not be made and the frame goes without a silhouette.
+    func hasTextures(
+        device: MTLDevice, screenPoints: CGSize, softness: Float, format: MTLPixelFormat
     ) -> Bool {
-        let screen = CGSize(width: CGFloat(uniforms.halfWidth * 2), height: CGFloat(uniforms.height))
-        let count = CurlShadowLevels.needed(maxWidth: uniforms.shadowMaxWidth)
-        if textures?.fits(screenPoints: screen, count: count) != true {
+        let count = CurlShadowLevels.needed(maxWidth: softness)
+        if textures?.fits(screenPoints: screenPoints, count: count, format: format) != true {
             // Normally made ahead; a size or width not seen before is made here.
             curlLog.notice("shadow levels made during a turn")
-            textures = CurlShadowTextures.make(device: commandBuffer.device, screenPoints: screen, count: count)
+            textures = CurlShadowTextures.make(
+                device: device, screenPoints: screenPoints, count: count, format: format
+            )
         }
+        return textures != nil
+    }
+
+    /// Encodes the outline and the blur; false — an encoder could not be made.
+    func encode(
+        into commandBuffer: MTLCommandBuffer, pipelines: Pipelines, constants: MTLBuffer,
+        softness: Float, outlineMesh: LeafMesh
+    ) -> Bool {
         guard let textures else { return false }
-        uniforms.shadowTopLevel = Float(count - 1)
+        let count = CurlShadowLevels.needed(maxWidth: softness)
 
         func pass(_ target: MTLTexture) -> MTLRenderCommandEncoder? {
             let descriptor = MTLRenderPassDescriptor()
@@ -133,7 +144,8 @@ final class CurlShadowPasses {
         outline.setRenderPipelineState(pipelines.outline)
         outline.setCullMode(.none)
         outline.setVertexBuffer(outlineMesh.vertices, offset: 0, index: 0)
-        outline.setVertexBytes(&uniforms, length: MemoryLayout<CurlUniforms>.size, index: 1)
+        outline.setVertexBuffer(constants, offset: 0, index: 1)
+        outline.setFragmentBuffer(constants, offset: 0, index: 1)
         outline.drawIndexedPrimitives(
             type: .triangle, indexCount: outlineMesh.indexCount, indexType: .uint32,
             indexBuffer: outlineMesh.indices, indexBufferOffset: 0

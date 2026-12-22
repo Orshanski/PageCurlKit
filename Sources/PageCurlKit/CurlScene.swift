@@ -61,7 +61,7 @@ struct CurlScene: Equatable {
         }
         leafBack = .target
         reversesTime = !isSpread && !forward
-        frontFacesCounterClockwise = CurlTrajectory.direction(isSpread: isSpread, forward: forward) > 0
+        frontFacesCounterClockwise = CurlStage.direction(isSpread: isSpread, forward: forward) > 0
     }
 
     func trajectoryProgress(_ progress: Float) -> Float {
