@@ -451,8 +451,8 @@ public final class PageCurlController<Host: PageCurlHost> {
     private func draw(_ view: UIView, size: CGSize, paper: UIColor) -> (image: UIImage, hasSpineBand: Bool) {
         assert(view.bounds.size == size, "The host spread view must match the container size")
         view.layoutIfNeeded()
-        // The curl draws the spine band itself: on the still halves it takes the darker of the band
-        // and the leaf's shadow, which a band baked into the snapshot cannot.
+        // The curl draws the spine band itself: how the band and the leaf's shadow meet is up to the
+        // leaf, and a band baked into the snapshot would leave it no choice.
         let spines = Self.spineShadowViews(in: view).filter { !$0.isHidden }
         spines.forEach { $0.isHidden = true }
         defer { spines.forEach { $0.isHidden = false } }

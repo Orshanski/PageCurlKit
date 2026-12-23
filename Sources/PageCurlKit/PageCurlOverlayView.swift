@@ -14,10 +14,8 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     public var onFinished: (() -> Void)?
 
     let commandQueue: MTLCommandQueue
-    private let leafPipeline: MTLRenderPipelineState
-    private let backgroundPipeline: MTLRenderPipelineState
-    private let shadowPasses: CurlShadowPasses
-    private let depthState: MTLDepthStencilState
+    private let pipelines: Pipelines
+    private let shadowPasses = CurlShadowPasses()
     private let quadBuffers: [BackgroundQuad: MTLBuffer]
     private let renderTargetStorage: MTLStorageMode
 
@@ -32,8 +30,12 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     private var meshes: [LeafMesh] = []
     private var targets: CurlRenderTargets?
     private var aheadKey: AheadKey?
+    /// The leaf's work for the next turn; `ready` is nil until it is done.
+    private var leafAhead: (id: AnyHashable, task: Task<Void, Never>, ready: (any Sendable)?)?
 
-    private var trajectory: CurlTrajectory?
+    private var leaf: CurlLeaf?
+    /// Nil — the turn has no shadow.
+    private var shadowLevels: Int?
     private var scene: CurlScene?
     private var duration: CFTimeInterval = 0
     private var framesPerSecond = 0
@@ -50,7 +52,8 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     private struct AheadKey: Equatable {
         let size: CGSize
         let scale: CGFloat
-        let shadowLevels: Int
+        let shadowLevels: Int?
+        let shadowFormat: MTLPixelFormat
     }
 
     // The pipelines and the render targets must agree on these, otherwise Metal rejects the pass.
@@ -63,9 +66,14 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
 
     private struct Pipelines {
         let queue: MTLCommandQueue
-        let leaf: MTLRenderPipelineState
-        let background: MTLRenderPipelineState
         let depth: MTLDepthStencilState
+        let overlayDepth: MTLDepthStencilState
+        /// By `LeafLook.name`.
+        let leaves: [String: LeafPipelines]
+    }
+
+    private struct LeafPipelines {
+        let steps: [(step: LeafLook.Step, state: MTLRenderPipelineState)]
         let shadow: CurlShadowPasses.Pipelines
     }
 
@@ -85,9 +93,30 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         guard let queue = device.makeCommandQueue() else {
             throw SetupFailure(reason: "no command queue")
         }
+        let depthDescriptor = MTLDepthStencilDescriptor()
+        depthDescriptor.depthCompareFunction = .greaterEqual
+        depthDescriptor.isDepthWriteEnabled = true
+        let depth = device.makeDepthStencilState(descriptor: depthDescriptor)
+        depthDescriptor.isDepthWriteEnabled = false
+        let overlayDepth = device.makeDepthStencilState(descriptor: depthDescriptor)
+        guard let depth, let overlayDepth else {
+            throw SetupFailure(reason: "no depth state")
+        }
+        var leaves: [String: LeafPipelines] = [:]
+        for leaf in LeafChoice.all {
+            leaves[leaf.look.name] = try leafPipelines(for: leaf.look, device: device)
+        }
+        let made = Pipelines(queue: queue, depth: depth, overlayDepth: overlayDepth, leaves: leaves)
+        pipelineCache = (ObjectIdentifier(device), made)
+        return made
+    }
+
+    private static func leafPipelines(
+        for look: LeafLook, device: MTLDevice
+    ) throws(SetupFailure) -> LeafPipelines {
         let library: MTLLibrary
         do {
-            library = try device.makeLibrary(source: pageCurlShaderSource, options: nil)
+            library = try device.makeLibrary(source: look.source, options: nil)
         } catch {
             throw SetupFailure(reason: "shaders did not compile: \(error.localizedDescription)")
         }
@@ -97,34 +126,36 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
             }
             return function
         }
-        func pipeline(_ vertex: String, _ fragment: String) throws(SetupFailure) -> MTLRenderPipelineState {
+        func pipeline(_ step: LeafLook.Step) throws(SetupFailure) -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = try function(vertex)
-            descriptor.fragmentFunction = try function(fragment)
+            descriptor.vertexFunction = try function(step.vertex)
+            descriptor.fragmentFunction = try function(step.fragment)
+            let color = descriptor.colorAttachments[0]!
             // Not an sRGB format, so snapshot pixels are written as is, without re-encoding.
-            descriptor.colorAttachments[0].pixelFormat = colorFormat
+            color.pixelFormat = colorFormat
+            if step.isOverlay {
+                color.isBlendingEnabled = true
+                color.sourceRGBBlendFactor = .sourceAlpha
+                color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                color.sourceAlphaBlendFactor = .zero
+                color.destinationAlphaBlendFactor = .one
+            }
             descriptor.depthAttachmentPixelFormat = depthFormat
             descriptor.rasterSampleCount = msaaSampleCount
             do {
                 return try device.makeRenderPipelineState(descriptor: descriptor)
             } catch {
-                throw SetupFailure(reason: "pipeline \(vertex) not built: \(error.localizedDescription)")
+                throw SetupFailure(reason: "pipeline \(step.vertex) not built: \(error.localizedDescription)")
             }
         }
-        let leaf = try pipeline("leaf_vertex", "leaf_fragment")
-        let background = try pipeline("background_vertex", "background_fragment")
-        let depthDescriptor = MTLDepthStencilDescriptor()
-        depthDescriptor.depthCompareFunction = .greaterEqual
-        depthDescriptor.isDepthWriteEnabled = true
-        guard let depth = device.makeDepthStencilState(descriptor: depthDescriptor) else {
-            throw SetupFailure(reason: "no depth state")
+        var steps: [(step: LeafLook.Step, state: MTLRenderPipelineState)] = []
+        for step in look.steps {
+            steps.append((step, try pipeline(step)))
         }
-        let made = Pipelines(
-            queue: queue, leaf: leaf, background: background, depth: depth,
-            shadow: try CurlShadowPasses.makePipelines(device: device, function: function)
+        return LeafPipelines(
+            steps: steps,
+            shadow: try CurlShadowPasses.makePipelines(for: look, device: device, function: function)
         )
-        pipelineCache = (ObjectIdentifier(device), made)
-        return made
     }
 
     /// The multisample and depth targets live only inside one render pass, so on Apple GPUs they
@@ -148,10 +179,7 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
             return nil
         }
         commandQueue = shared.queue
-        leafPipeline = shared.leaf
-        backgroundPipeline = shared.background
-        depthState = shared.depth
-        shadowPasses = CurlShadowPasses(pipelines: shared.shadow)
+        pipelines = shared
 
         var quadBuffers: [BackgroundQuad: MTLBuffer] = [:]
         for quad in BackgroundQuad.allCases {
@@ -256,14 +284,15 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
 
         var red: CGFloat = 1, green: CGFloat = 1, blue: CGFloat = 1, alpha: CGFloat = 1
         request.paperColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-        let trajectory = CurlTrajectory(
+        let stage = CurlStage(
             sizePoints: sizePoints, isSpread: request.isSpread, forward: request.forward,
             paper: (Float(red), Float(green), Float(blue)), configuration: configuration
         )
-        guard let leaf = mesh(
-            width: trajectory.sheetWidth, height: trajectory.sheetHeight, step: LeafMeshGeometry.leafStep
+        let kind = LeafChoice.leaf(for: configuration)
+        guard let leafGrid = mesh(
+            width: stage.sheetWidth, height: stage.sheetHeight, step: LeafMeshGeometry.leafStep
         ), let outline = mesh(
-            width: trajectory.sheetWidth, height: trajectory.sheetHeight, step: LeafMeshGeometry.shadowStep
+            width: stage.sheetWidth, height: stage.sheetHeight, step: LeafMeshGeometry.shadowStep
         ) else {
             curlLog.error("overlay not prepared: the leaf mesh was not allocated")
             return false
@@ -273,9 +302,10 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
         currentTexture = current
         spineBand = (request.currentSpread.showsSpineBand, request.targetSpread.showsSpineBand)
         targetTexture = target
-        leafMesh = leaf
+        leafMesh = leafGrid
         outlineMesh = outline
-        self.trajectory = trajectory
+        leaf = kind.leaf(stage: stage, configuration: configuration, ready: leafAhead?.ready)
+        shadowLevels = configuration.shadow.levels
         scene = CurlScene(isSpread: request.isSpread, forward: request.forward)
         duration = configuration.duration
         framesPerSecond = configuration.preferredFramesPerSecond
@@ -288,26 +318,37 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
     /// queue, so a turn of this size finds them ready.
     func prepareAhead(sizePoints: CGSize, scale: CGFloat, configuration: PageCurlConfiguration) {
         guard let device, sizePoints.width > 0, sizePoints.height > 0 else { return }
-        let levels = CurlShadowLevels.needed(maxWidth: Float(configuration.shadow.maxWidth))
-        let key = AheadKey(size: sizePoints, scale: scale, shadowLevels: levels)
+        let kind = LeafChoice.leaf(for: configuration)
+        let stages = CurlStage.ahead(sizePoints: sizePoints, configuration: configuration)
+        startLeafWork(kind.workAhead(for: stages, configuration: configuration))
+        let levels = configuration.shadow.levels
+        let shadowFormat = CurlShadowTextures.format(channels: kind.look.silhouetteChannels)
+        let key = AheadKey(
+            size: sizePoints, scale: scale, shadowLevels: levels, shadowFormat: shadowFormat
+        )
         guard key != aheadKey else { return }
         aheadKey = key
         let handle = MetalHandle(object: device)
         let storage = renderTargetStorage
         let formats = (color: Self.colorFormat, depth: Self.depthFormat, samples: Self.msaaSampleCount)
+        let sheets = stages.map { (width: $0.sheetWidth, height: $0.sheetHeight) }
         Task.detached(priority: .utility) { [weak self] in
             let device = handle.object
-            let width = Float(sizePoints.width)
-            let height = Float(sizePoints.height)
             var meshes: [LeafMesh] = []
-            for sheetWidth in [width / 2, width] {
+            for sheet in sheets {
                 for step in [LeafMeshGeometry.leafStep, LeafMeshGeometry.shadowStep] {
-                    if let mesh = LeafMesh.make(device: device, width: sheetWidth, height: height, step: step) {
+                    if let mesh = LeafMesh.make(
+                        device: device, width: sheet.width, height: sheet.height, step: step
+                    ) {
                         meshes.append(mesh)
                     }
                 }
             }
-            let shadow = CurlShadowTextures.make(device: device, screenPoints: sizePoints, count: levels)
+            let shadow = levels.flatMap {
+                CurlShadowTextures.make(
+                    device: device, screenPoints: sizePoints, count: $0, format: shadowFormat
+                )
+            }
             let targets = CurlRenderTargets.make(
                 device: device,
                 width: Int((sizePoints.width * scale).rounded()),
@@ -324,6 +365,22 @@ public final class PageCurlOverlayView: MTKView, PageCurlOverlayAnimating {
                 if let targets { self.targets = targets }
             }
         }
+    }
+
+    /// One work at a time: other values drop the old work and what it gave, the same ones keep both.
+    private func startLeafWork(_ work: LeafWork?) {
+        guard work?.id != leafAhead?.id else { return }
+        leafAhead?.task.cancel()
+        leafAhead = nil
+        guard let work else { return }
+        let run = work.run
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let made = try? run() else { return }
+            await MainActor.run {
+                if !Task.isCancelled { self?.leafAhead?.ready = made }
+            }
+        }
+        leafAhead = (work.id, task, nil)
     }
 
     /// The grid made ahead for this sheet, or one made now.
@@ -483,8 +540,8 @@ extension PageCurlOverlayView: MTKViewDelegate {
 
     /// Encodes and presents one frame; returns why it was not drawn, or nil.
     private func renderFrame(progress: Float) -> String? {
-        guard let trajectory, let scene, let currentTexture, let targetTexture, let leafMesh,
-              let outlineMesh
+        guard let leaf, let scene, let currentTexture, let targetTexture, let leafMesh,
+              let outlineMesh, let leafPipelines = pipelines.leaves[type(of: leaf).look.name]
         else {
             return "nothing prepared"
         }
@@ -494,11 +551,27 @@ extension PageCurlOverlayView: MTKViewDelegate {
         ) else { return "render targets not allocated" }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return "no command buffer" }
 
-        var uniforms = trajectory.uniforms(atProgress: scene.trajectoryProgress(progress))
-        if uniforms.shadowStrength > 0, !shadowPasses.encode(
-            into: commandBuffer, uniforms: &uniforms, outlineMesh: outlineMesh
-        ) {
-            uniforms.shadowStrength = 0
+        let device = commandBuffer.device
+        let hasSilhouette = shadowLevels.map {
+            shadowPasses.hasTextures(
+                device: device,
+                screenPoints: CGSize(
+                    width: CGFloat(leaf.screenHalfWidth * 2), height: CGFloat(leaf.sheetHeight)
+                ),
+                count: $0, format: leafPipelines.shadow.format
+            )
+        } ?? false
+        let leafFrame = leaf.frame(
+            atProgress: scene.trajectoryProgress(progress), hasSilhouette: hasSilhouette
+        )
+        guard let constants = device.makeBuffer(
+            bytes: leafFrame.constants, length: leafFrame.constants.count * MemoryLayout<Float>.stride
+        ) else { return "no buffer for the leaf's constants" }
+        if leafFrame.drawsSilhouette, let shadowLevels {
+            guard shadowPasses.encode(
+                into: commandBuffer, pipelines: leafPipelines.shadow, constants: constants,
+                count: shadowLevels, outlineMesh: outlineMesh
+            ) else { return "silhouette not encoded" }
         }
 
         let descriptor = MTLRenderPassDescriptor()
@@ -522,45 +595,52 @@ extension PageCurlOverlayView: MTKViewDelegate {
             (snapshot == .current ? spineBand.current : spineBand.target) ? 1 : 0
         }
 
-        encoder.setDepthStencilState(depthState)
         encoder.setCullMode(.none)
         // Without this the leaf shows its back at t=0.
         encoder.setFrontFacing(scene.frontFacesCounterClockwise ? .counterClockwise : .clockwise)
 
-        var gutter = trajectory.lightTable
-        let gutterLength = gutter.count * MemoryLayout<Float>.stride
-        encoder.setRenderPipelineState(backgroundPipeline)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CurlUniforms>.size, index: 1)
-        encoder.setFragmentBytes(&gutter, length: gutterLength, index: 2)
-        // Without a shadow the shader reads none of these, but every slot must be bound.
-        let shadowLevels = uniforms.shadowStrength > 0
+        encoder.setVertexBuffer(constants, offset: 0, index: 1)
+        encoder.setFragmentBuffer(constants, offset: 0, index: 1)
+        encoder.setFragmentBytes(
+            leaf.tables, length: leaf.tables.count * MemoryLayout<Float>.stride, index: 2
+        )
+        // Without a silhouette the shaders read none of these, but every slot must be bound.
+        let silhouette = leafFrame.drawsSilhouette
             ? shadowPasses.levels
             : Array(repeating: currentTexture, count: CurlShadowLevels.count)
-        encoder.setFragmentTextures(shadowLevels, range: 1..<(1 + CurlShadowLevels.count))
-        for background in scene.backgrounds {
-            encoder.setVertexBuffer(quadBuffers[background.quad], offset: 0, index: 0)
-            encoder.setFragmentTexture(texture(background.snapshot), index: 0)
-            var hasBand = band(background.snapshot)
-            encoder.setFragmentBytes(&hasBand, length: MemoryLayout<Float>.size, index: 3)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        for (step, state) in leafPipelines.steps {
+            encoder.setRenderPipelineState(state)
+            encoder.setDepthStencilState(step.isOverlay ? pipelines.overlayDepth : pipelines.depth)
+            switch step.content {
+            case .pages:
+                encoder.setFragmentTextures(silhouette, range: 1..<(1 + CurlShadowLevels.count))
+                for background in scene.backgrounds {
+                    encoder.setVertexBuffer(quadBuffers[background.quad], offset: 0, index: 0)
+                    encoder.setFragmentTexture(texture(background.snapshot), index: 0)
+                    var hasBand = band(background.snapshot)
+                    encoder.setFragmentBytes(&hasBand, length: MemoryLayout<Float>.size, index: 3)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                }
+            case .leaf:
+                encoder.setVertexBuffer(leafMesh.vertices, offset: 0, index: 0)
+                var leafBands = SIMD2<Float>(band(scene.leafFace), band(scene.leafBack))
+                encoder.setFragmentBytes(&leafBands, length: MemoryLayout<SIMD2<Float>>.size, index: 3)
+                encoder.setFragmentTexture(texture(scene.leafFace), index: 0)
+                encoder.setFragmentTexture(texture(scene.leafBack), index: 1)
+                encoder.setFragmentTextures(silhouette, range: 2..<(2 + CurlShadowLevels.count))
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: leafMesh.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: leafMesh.indices,
+                    indexBufferOffset: 0
+                )
+            case .strips(let count, let vertexCount):
+                encoder.drawPrimitives(
+                    type: .triangleStrip, vertexStart: 0, vertexCount: vertexCount, instanceCount: count
+                )
+            }
         }
-
-        encoder.setRenderPipelineState(leafPipeline)
-        encoder.setVertexBuffer(leafMesh.vertices, offset: 0, index: 0)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<CurlUniforms>.size, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CurlUniforms>.size, index: 1)
-        encoder.setFragmentBytes(&gutter, length: gutterLength, index: 2)
-        var leafBands = SIMD2<Float>(band(scene.leafFace), band(scene.leafBack))
-        encoder.setFragmentBytes(&leafBands, length: MemoryLayout<SIMD2<Float>>.size, index: 3)
-        encoder.setFragmentTexture(texture(scene.leafFace), index: 0)
-        encoder.setFragmentTexture(texture(scene.leafBack), index: 1)
-        encoder.drawIndexedPrimitives(
-            type: .triangle,
-            indexCount: leafMesh.indexCount,
-            indexType: .uint32,
-            indexBuffer: leafMesh.indices,
-            indexBufferOffset: 0
-        )
 
         encoder.endEncoding()
         // First frame: wait until scheduled and present directly so it lands in the current Core

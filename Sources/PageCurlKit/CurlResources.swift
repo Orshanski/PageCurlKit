@@ -46,7 +46,9 @@ final class LeafMesh: @unchecked Sendable {
 
 /// The shadow's levels for one screen size.
 final class CurlShadowTextures: @unchecked Sendable {
-    static let format: MTLPixelFormat = .rg16Float
+    static func format(channels: Int) -> MTLPixelFormat {
+        channels > 2 ? .rgba16Float : .rg16Float
+    }
 
     /// Level 0 is the sharp outline, the others as `CurlShadowLevels` lays them out.
     let levels: [MTLTexture]
@@ -66,7 +68,9 @@ final class CurlShadowTextures: @unchecked Sendable {
         )
     }
 
-    static func make(device: MTLDevice, screenPoints: CGSize, count: Int) -> CurlShadowTextures? {
+    static func make(
+        device: MTLDevice, screenPoints: CGSize, count: Int, format: MTLPixelFormat
+    ) -> CurlShadowTextures? {
         let (width, height) = outlineSize(screenPoints: screenPoints)
         func texture(_ w: Int, _ h: Int) -> MTLTexture? {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -89,9 +93,10 @@ final class CurlShadowTextures: @unchecked Sendable {
         return CurlShadowTextures(levels: levels, halfway: halfway)
     }
 
-    func fits(screenPoints: CGSize, count: Int) -> Bool {
+    func fits(screenPoints: CGSize, count: Int, format: MTLPixelFormat) -> Bool {
         let size = Self.outlineSize(screenPoints: screenPoints)
-        return levels.count >= count && levels[0].width == size.width && levels[0].height == size.height
+        return levels.count >= count && levels[0].pixelFormat == format
+            && levels[0].width == size.width && levels[0].height == size.height
     }
 }
 

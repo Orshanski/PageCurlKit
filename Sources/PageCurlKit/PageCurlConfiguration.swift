@@ -29,7 +29,7 @@ public struct PageCurlConfiguration {
     /// How much the leaf darkens where its surface turns away from the lamp; 0 turns it off.
     public var leafTone: CGFloat = 0.3
 
-    /// The shadow the lifted leaf casts on the page under it. Its strength also sets the spine
+    /// The shadow the lifted leaf casts. Its strength also sets the spine
     /// band's depth, so it stays when the shadow is turned off.
     public var shadow = CurlShadowStyle()
 
@@ -44,12 +44,16 @@ public struct PageCurlConfiguration {
     /// view has one. Turning it on or off drops the controller's snapshots and takes them again.
     public var spineShadow: SpineShadowStyle? = SpineShadowStyle()
 
+    /// How the leaf moves. The cone and cylinder parameters above belong to `.cone`.
+    public var motion = PageCurlMotion.cone
+
     public init() {}
 }
 
-/// The leaf's shadow on the page: the leaf seen from a lamp, softer where the leaf is higher.
+/// The leaf's shadow on the page and, for a rolling leaf, on the leaf itself: the leaf seen from a
+/// lamp, softer where the leaf is higher.
 public struct CurlShadowStyle: Equatable {
-    /// The leaf casts its shadow on the page.
+    /// When false, the leaf casts no shadow, neither on the page nor on itself.
     public var isEnabled = true
     /// How much darker the page is under the edge of the shadow.
     public var strength: CGFloat = 0.18

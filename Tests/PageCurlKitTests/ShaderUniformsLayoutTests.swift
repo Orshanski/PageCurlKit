@@ -4,23 +4,30 @@ import XCTest
 final class ShaderUniformsLayoutTests: XCTestCase {
 
     func testSwiftFieldsMatchShaderStruct() throws {
+        XCTAssertEqual(swiftFields(of: CurlUniforms()), try shaderFields(of: "CurlUniforms"))
+        XCTAssertEqual(swiftFields(of: StageUniforms()), try shaderFields(of: "LeafStage"))
+    }
+
+    private func swiftFields(of uniforms: Any) -> [String] {
+        Mirror(reflecting: uniforms).children.compactMap(\.label)
+    }
+
+    private func shaderFields(of name: String) throws -> [String] {
         let source = pageCurlShaderSource
-        let start = try XCTUnwrap(source.range(of: "struct CurlUniforms {"))
+        let start = try XCTUnwrap(source.range(of: "struct \(name) {"))
         let end = try XCTUnwrap(source.range(of: "};", range: start.upperBound..<source.endIndex))
-        let shaderFields = source[start.upperBound..<end.lowerBound]
+        return source[start.upperBound..<end.lowerBound]
             .split(separator: "\n")
             .compactMap { line -> String? in
                 let code = line.split(separator: "/").first ?? ""
                 let words = code.split(whereSeparator: { $0 == " " || $0 == ";" })
-                guard words.count == 2, words[0] == "float" else { return nil }
+                guard words.count == 2, ["float", "LeafStage"].contains(words[0]) else { return nil }
                 return String(words[1])
             }
-        let swiftFields = Mirror(reflecting: CurlUniforms()).children.compactMap(\.label)
-        XCTAssertEqual(swiftFields, shaderFields)
     }
 
     func testLayoutIsTightFloats() {
-        XCTAssertEqual(MemoryLayout<CurlUniforms>.size, 28 * MemoryLayout<Float>.size)
+        XCTAssertEqual(MemoryLayout<CurlUniforms>.size, 30 * MemoryLayout<Float>.size)
         XCTAssertEqual(MemoryLayout<CurlUniforms>.stride, MemoryLayout<CurlUniforms>.size)
     }
 }

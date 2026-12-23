@@ -12,10 +12,12 @@ enum PageLight {
     }
 
     /// The tone of paper whose normal makes `cosine` with the lamp: 1 where it faces the lamp as
-    /// much as a flat page does or more, darker where it turns away.
-    static func tone(cosine: Float, _ configuration: PageCurlConfiguration) -> Float {
+    /// much as a flat page does or more, darker where it turns away, down to `darkestCosine`.
+    static func tone(
+        cosine: Float, darkestCosine: Float, _ configuration: PageCurlConfiguration
+    ) -> Float {
         let flat = lamp(configuration).z
-        let light = min(1, max(cosine, 0) / flat)
+        let light = min(1, (max(cosine, darkestCosine) - darkestCosine) / (flat - darkestCosine))
         return 1 - Float(configuration.leafTone) * (1 - light)
     }
 
@@ -28,11 +30,14 @@ enum PageLight {
     static let leftBandStart = toneSamples
     static let rightBandStart = toneSamples + bandSamples
 
-    static func toneTable(_ configuration: PageCurlConfiguration) -> [Float] {
+    static func toneTable(_ configuration: PageCurlConfiguration, darkestCosine: Float) -> [Float] {
         let flat = lamp(configuration).z
         return (0..<toneSamples).map { index in
             let share = Float(index) / Float(toneSamples - 1)
-            return tone(cosine: lowestCosine + (flat - lowestCosine) * share, configuration)
+            return tone(
+                cosine: lowestCosine + (flat - lowestCosine) * share, darkestCosine: darkestCosine,
+                configuration
+            )
         }
     }
 
@@ -67,8 +72,8 @@ enum PageLight {
         )
     }
 
-    static func shaderTable(_ configuration: PageCurlConfiguration) -> [Float] {
+    static func shaderTable(_ configuration: PageCurlConfiguration, darkestCosine: Float) -> [Float] {
         let band = spineBand(configuration)
-        return toneTable(configuration) + band.left + band.right
+        return toneTable(configuration, darkestCosine: darkestCosine) + band.left + band.right
     }
 }
