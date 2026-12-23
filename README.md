@@ -188,11 +188,15 @@ final class MiniPagerViewController: UIViewController, PageCurlHost {
 `PageCurlConfiguration`, mutable on a live controller; applies starting with
 the next curl:
 
+- **Motion** — `motion`: `.cone` (default) — the leaf bends around a cone or a
+  cylinder and turns about the spine; `.rollingLeaf` — the leaf rolls over the
+  page, see [Rolling leaf](#rolling-leaf).
 - **Timing** — `duration`, which is also the quiet window;
   `preferredFramesPerSecond` (0 — device maximum).
 - **Shape** — `coneShare` (−1 tight at the bottom corner, 0 a cylinder, +1
-  tight at the top corner), `cylinderRadiusScale`, `coneReturnsAfterRelease`,
-  `eyeDistance` (in screen heights: nearer makes the lifted leaf grow more).
+  tight at the top corner), `cylinderRadiusScale`, `coneReturnsAfterRelease`:
+  these three work for `.cone` only; `eyeDistance` (in screen heights: nearer
+  makes the lifted leaf grow more) works for both kinds.
 - **Lamp** — `lampAngle` and `lampElevation`: one lamp for the leaf's tone,
   its shadow and the spine.
 - **Tone** — `leafTone`: how much the leaf darkens where it turns away from
@@ -221,6 +225,51 @@ See Apple's [Optimizing iPhone and iPad apps to support ProMotion displays](http
 
 Finger tracking (`PageCurlProgressSource.gesture`) is a stub: the entry point
 is reserved, the implementation is not there yet.
+
+## Rolling leaf
+
+The second kind of turn, since 2.1.0: a fold runs from the outer edge to the
+spine, and the leaf rolls over the page behind it.
+
+```swift
+var configuration = PageCurlConfiguration.rollingLeaf // the rolling leaf with its defaults
+var style = RollingLeafStyle()
+style.bendRadius = 0.25
+style.arcDepth = 0.05
+configuration.motion = .rollingLeaf(style)
+curl.configuration = configuration
+```
+
+`RollingLeafStyle`:
+
+- `bendRadius` — radius of the fold, as a share of the page's width; default
+  about 0.19. Larger makes a softer, higher roll.
+- `arcDepth` — how far down the top corner dips on its way across, as a share
+  of the page's height; default about 0.09. 0 — the corner goes straight
+  across.
+- `edgeLineWidth` — thickness of the thin line along the lifted leaf's border,
+  in points; default 1.
+- `edgeLineDarkness` — how dark that line is, from 0 (off) to 1; default 0.35.
+
+The arc has a physical limit: a sheet can dip only so far without stretching.
+It depends on the page's proportions, `bendRadius` and `eyeDistance`; a deeper
+`arcDepth` is played at the limit. If you give the reader a slider, ask for its
+end instead of hardcoding it:
+
+```swift
+let limit = configuration.deepestArc(sizePoints: view.bounds.size, isSpread: isSpread)
+```
+
+`duration`, the lamp, `leafTone`, `shadow`, `spineShadow`, `backMirrorOpacity`
+and `eyeDistance` work for both kinds. `PageCurlConfiguration.rollingLeaf`
+differs from the plain defaults in one more value: `lampAngle` is 150 instead
+of 135. The rolling leaf also casts its shadow on its own flat part.
+
+The leaf's path is worked out ahead of time, in the background, by
+`prefetch()`. Call it after changing the configuration too; otherwise the next
+turn works the path out on the main thread and starts a fraction of a second
+late. `PageCurlOverlayView` on its own always does so on the first turn with
+given settings.
 
 ## The bare effect
 
@@ -279,7 +328,7 @@ if curl.configuration.spineShadow != nil, isSpread {
 shows a single page, landscape a two-page spread. A self-contained host of
 the protocol and the living code of this recipe.
 The gear button opens a tuning panel that writes into the live controller's
-configuration.
+configuration; each kind of turn has its own tab there.
 
 ## License
 
